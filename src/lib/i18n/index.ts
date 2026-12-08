@@ -12,7 +12,9 @@ const ZH: Record<string, string> = {
   "Close terminal": "关闭终端",
   "No active editor or terminal": "当前没有可搜索的编辑器或终端",
   "Close tab or pane": "关闭标签或面板",
+  "Close tabs to the left": "关闭左侧标签",
   "Close tabs to the right": "关闭右侧标签",
+  "Close all tabs": "关闭全部标签",
   "Close other tabs": "关闭其他标签",
   Close: "关闭",
   Collapse: "折叠",
@@ -40,6 +42,36 @@ const ZH: Record<string, string> = {
   "Scroll tabs left": "向左滚动标签",
   "Scroll tabs right": "向右滚动标签",
   "Open files": "打开文件列表",
+  "Open any web page in main viewport":
+    "在主视口中接入任意网页（支持本地服务与在线站点）",
+  "Open Web Page in Viewport": "在主视口中接入网页",
+  "Web URL": "网页地址",
+  "https://example.com or localhost:3000":
+    "https://example.com 或 localhost:3000",
+  "Enter any local or online URL and press Enter to open":
+    "输入任意本地服务或在线网页地址，按 Enter 在当前视口打开",
+  Confirm: "确认",
+  "Please enter a valid http/https URL": "请输入有效的 http 或 https 地址",
+  "Access local services, dev previews, docs, or online web apps directly in an isolated viewport.":
+    "支持接入本地服务、开发预览、文档与任意在线网页，在隔离视口中直接访问",
+  "Recent URLs": "最近访问",
+  "Copy URL": "复制网页地址",
+  "Refresh web page": "刷新当前网页",
+  "Redirected page refuses to be embedded":
+    "页面跳转的目标地址禁止内嵌显示，建议在外部浏览器打开",
+  "Open in External Browser": "在外部浏览器打开",
+  "Open in system browser (recommended for login & restricted sites)":
+    "在系统浏览器中打开（适用于需要登录认证或限制内嵌的网页）",
+  "Embed restricted": "嵌入受限",
+  Unreachable: "连接失败",
+  "Blocked by X-Frame-Options": "目标站点响应头限制 iframe 内嵌",
+  "Page refuses to be embedded": "目标网页拒绝被内嵌显示",
+  "The target site sent a security header blocking iframe embedding. Please open it in your external browser, or adjust X-Frame-Options / CSP frame-ancestors on the server.":
+    "目标站点返回的响应头禁止通过 iframe 内嵌渲染。部分限制嵌入或需要完整会话认证的网页请使用外部浏览器打开，或在服务端调整 X-Frame-Options / CSP frame-ancestors 策略。",
+  "Unable to reach URL": "无法连接到目标网页",
+  "Could not connect to the target address. Please check the URL, network connection, or verify that the local web service is running.":
+    "无法连接到该地址；请检查网址、网络连接，或确认本地 Web 服务已启动且端口一致。",
+  Dismiss: "忽略提示",
   "Filter open files": "筛选已打开文件",
   "No open files match": "没有匹配的已打开文件",
   Rename: "重命名",
@@ -59,6 +91,14 @@ const ZH: Record<string, string> = {
   "Open in Side": "在侧边打开",
   "Close comparison view": "关闭对照视图",
   "Open in Terminal": "在终端中打开",
+  "Pi Rust is not installed": "未安装",
+  "Installing Pi Rust…": "安装中…",
+  "Pi Rust is installed": "已安装",
+  "Pi Rust installation is damaged": "安装损坏",
+  "Pi Rust is unavailable on this platform": "当前平台不支持",
+  "Loading Pi Rust installation status…": "正在读取安装状态…",
+  "Install Pi Rust": "安装 Pi Rust",
+  "Reinstall Pi Rust": "重新安装",
   "Open settings": "打开设置",
   "No current directory": "没有当前目录",
   "No commands found. Type ? to see search modes.":
@@ -92,9 +132,6 @@ const ZH: Record<string, string> = {
   "Text Diff": "文本对照",
   "Compare two texts in aligned editors with automatic difference highlighting.":
     "在对齐编辑器中比较两段文本并自动高亮差异。",
-  "Taskbar unread badge": "任务栏待读角标",
-  "Show finished Pi and Codex tasks as a count on the app icon. Default on.":
-    "把 Pi 和 Codex 已完成未查看的任务数叠到应用图标右下角。默认开启。",
   Shortcuts: "快捷键",
   "Show hidden files": "显示隐藏文件",
   "Semi-Bold": "半粗",
@@ -122,7 +159,7 @@ const ZH: Record<string, string> = {
   "Loading WSL distros...": "正在加载 WSL 发行版…",
   "WSL unavailable": "WSL 不可用",
   "No WSL distros found": "未找到 WSL 发行版",
-  "Add folder to workspace": "添加文件夹到工作区",
+  "Add folder to workspace": "添加文件夹到多根工作区",
   "Choose folder": "选择文件夹",
   "Choose a folder to add it immediately.": "选择文件夹后将立即加入工作区。",
   "Choose a folder first": "请先选择文件夹",
@@ -321,6 +358,13 @@ const ZH: Record<string, string> = {
   "Click to open the GitHub release page": "点击可打开 GitHub Release 下载页",
   "Current version": "当前版本",
   "Latest version": "最新版本",
+  "Go back": "后退",
+  "Go forward": "前进",
+  "Web view paused while menu or dialog is open":
+    "浮层菜单或弹窗展开中，网页已暂隐",
+  "Restore automatically when closed": "关闭浮层后自动恢复显示",
+  "Force show web view": "强制显示网页",
+  "Loading embedded web view...": "正在加载内嵌网页视图...",
 };
 
 /** 根据当前语言把界面文案映射为中文，未收录文案保持英文。 */

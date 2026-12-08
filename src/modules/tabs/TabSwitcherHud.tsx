@@ -1,3 +1,4 @@
+import { webHostLabel } from "@/modules/web/url";
 import { cn } from "@/lib/utils";
 import { useMemo } from "react";
 import { labelFor } from "./lib/tabLabel";
@@ -12,6 +13,7 @@ function subtitleFor(tab: Tab): string | null {
       : null;
   if (tab.kind === "editor" || tab.kind === "markdown" || tab.kind === "html")
     return tab.path.split(/[\\/]/).filter(Boolean).slice(-2, -1)[0] ?? null;
+  if (tab.kind === "web") return webHostLabel(tab.url);
   return null;
 }
 
@@ -31,6 +33,7 @@ export function TabSwitcherHud({
   return (
     <div
       aria-hidden
+      data-web-overlay="true"
       className="pointer-events-none fixed inset-0 z-[100] flex items-center justify-center"
     >
       <div className="flex max-h-[60vh] w-72 flex-col gap-0.5 overflow-y-auto rounded-2xl border border-border bg-popover/95 p-1.5 shadow-2xl ring-1 ring-foreground/5 backdrop-blur-md">

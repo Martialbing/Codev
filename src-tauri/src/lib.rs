@@ -2,10 +2,12 @@ pub mod modules;
 #[cfg(target_os = "windows")]
 mod window_material;
 
-use modules::{browser, codex_agent, fs, git, github, history, pi_agent, pty, voice, workspace};
+use modules::{agent_host, app_db, fs, github, history, pty, voice, web, workspace};
+use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 #[cfg(target_os = "macos")]
@@ -13,15 +15,20 @@ use tauri::PhysicalPosition;
 use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 #[cfg(target_os = "windows")]
 use webview2_com::{
-    take_pwstr, Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    take_pwstr,
+    Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Settings3, COREWEBVIEW2_WEB_ERROR_STATUS,
+    },
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler,
 };
 #[cfg(target_os = "windows")]
-use windows::core::{Interface, PWSTR};
+use windows::core::{Interface, BOOL, PWSTR};
 
 const HTML_PREVIEW_BRIDGE: &str = include_str!("html_preview_bridge.js");
 
 /// 应用内 WebView 允许继续加载的地址，其余 http(s) 交给系统浏览器。
+#[cfg(any(target_os = "windows", test))]
 fn is_app_webview_url(uri: &str) -> bool {
     let lower = uri.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -53,6 +60,7 @@ fn is_app_webview_url(uri: &str) -> bool {
         || lower.starts_with("https://[::1]")
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn is_external_browser_url(uri: &str) -> bool {
     let lower = uri.trim().to_ascii_lowercase();
     (lower.starts_with("http://")
@@ -62,6 +70,7 @@ fn is_external_browser_url(uri: &str) -> bool {
         && !is_app_webview_url(uri)
 }
 
+#[cfg(target_os = "windows")]
 fn open_external_browser(uri: &str) {
     if let Err(error) = tauri_plugin_opener::open_url(uri, None::<&str>) {
         log::warn!("[Codev] failed to open external url {uri}: {error}");
@@ -146,6 +155,11 @@ fn keep_main_webview_on_minimize(
                 minimized || too_small
             );
             if minimized {
+                for (child_label, child_webview) in window.app_handle().webviews() {
+                    if child_label.starts_with("web-child-") {
+                        let _ = child_webview.hide();
+                    }
+                }
                 return;
             }
             if too_small {
@@ -157,12 +171,52 @@ fn keep_main_webview_on_minimize(
                 size: (*size).into(),
             });
         }
+        tauri::WindowEvent::ScaleFactorChanged {
+            scale_factor,
+            new_inner_size,
+            ..
+        } => {
+            let minimized = window.is_minimized().unwrap_or(false);
+            let too_small = main_window_below_min_size(&window, *new_inner_size);
+            log::info!(
+                "[Codev] main webview scale changed {}x{} scale={:.2} minimized={minimized} skip={}",
+                new_inner_size.width,
+                new_inner_size.height,
+                scale_factor,
+                minimized || too_small
+            );
+            if minimized || too_small {
+                return;
+            }
+            let _ = webview.set_bounds(tauri::Rect {
+                position: tauri::PhysicalPosition::new(0, 0).into(),
+                size: (*new_inner_size).into(),
+            });
+        }
+        tauri::WindowEvent::Moved(_) => {
+            if window.is_minimized().unwrap_or(false) {
+                return;
+            }
+            if let Ok(size) = window.inner_size() {
+                if !main_window_below_min_size(&window, size) {
+                    let _ = webview.set_bounds(tauri::Rect {
+                        position: tauri::PhysicalPosition::new(0, 0).into(),
+                        size: size.into(),
+                    });
+                }
+            }
+        }
         tauri::WindowEvent::Focused(true) => {
             if window.is_minimized().unwrap_or(false) {
                 return;
             }
             if let Ok(size) = window.inner_size() {
-                let _ = restore_collapsed_main_window(&window, size, false);
+                if !restore_collapsed_main_window(&window, size, false) {
+                    let _ = webview.set_bounds(tauri::Rect {
+                        position: tauri::PhysicalPosition::new(0, 0).into(),
+                        size: size.into(),
+                    });
+                }
             }
         }
         _ => {}
@@ -207,11 +261,40 @@ fn disable_browser_accelerator_keys(
         .map_err(|error| error.to_string())
 }
 
-/// 拦住 PDF/iframe 把顶层 WebView 导航成外部网页，改为系统浏览器打开。
+#[cfg(target_os = "windows")]
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebFrameNavFailedPayload {
+    url: String,
+    error_status: i32,
+}
+
+#[cfg(target_os = "windows")]
+fn is_trackable_iframe_url(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    const SHELL_PREFIXES: &[&str] = &[
+        "https://tauri.localhost",
+        "http://tauri.localhost",
+        "https://asset.localhost",
+        "http://asset.localhost",
+        "https://ipc.localhost",
+        "http://ipc.localhost",
+        "http://localhost:1420",
+        "http://127.0.0.1:1420",
+    ];
+    !SHELL_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+}
+
+/// 拦住 PDF/iframe 把顶层 WebView 导航成外部网页，改为系统浏览器打开；
+/// 同时监听外部 iframe 二次跳转失败，通知前端引导用户切换独立窗口。
 #[cfg(target_os = "windows")]
 fn guard_webview_navigation(window: &tauri::WebviewWindow<tauri::Wry>) -> Result<(), String> {
+    let app_handle = window.app_handle().clone();
     window
-        .with_webview(|webview| {
+        .with_webview(move |webview| {
             let result = (|| -> Result<(), String> {
                 let core_webview = unsafe {
                     webview
@@ -220,6 +303,11 @@ fn guard_webview_navigation(window: &tauri::WebviewWindow<tauri::Wry>) -> Result
                         .map_err(|error| error.to_string())?
                 };
                 let mut token = 0_i64;
+                let pending_frames: Arc<Mutex<HashMap<u64, String>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
+                let pending_start = Arc::clone(&pending_frames);
+                let pending_done = Arc::clone(&pending_frames);
+                let app_for_frame = app_handle.clone();
                 unsafe {
                     core_webview
                         .add_NavigationStarting(
@@ -255,6 +343,66 @@ fn guard_webview_navigation(window: &tauri::WebviewWindow<tauri::Wry>) -> Result
                                 if is_external_browser_url(&uri) {
                                     args.SetHandled(true)?;
                                     open_external_browser(&uri);
+                                }
+                                Ok(())
+                            })),
+                            &mut token,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    core_webview
+                        .add_FrameNavigationStarting(
+                            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                                let Some(args) = args else {
+                                    return Ok(());
+                                };
+                                let uri = {
+                                    let mut uri = PWSTR::null();
+                                    args.Uri(&mut uri)?;
+                                    take_pwstr(uri)
+                                };
+                                if !is_trackable_iframe_url(&uri) {
+                                    return Ok(());
+                                }
+                                let mut nav_id = 0_u64;
+                                args.NavigationId(&mut nav_id)?;
+                                if let Ok(mut map) = pending_start.lock() {
+                                    if map.len() > 256 {
+                                        map.clear();
+                                    }
+                                    map.insert(nav_id, uri);
+                                }
+                                Ok(())
+                            })),
+                            &mut token,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    core_webview
+                        .add_FrameNavigationCompleted(
+                            &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                                let Some(args) = args else {
+                                    return Ok(());
+                                };
+                                let mut nav_id = 0_u64;
+                                args.NavigationId(&mut nav_id)?;
+                                let failed_uri = pending_done
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut map| map.remove(&nav_id));
+                                let mut is_success = BOOL(1);
+                                args.IsSuccess(&mut is_success)?;
+                                if !is_success.as_bool() {
+                                    if let Some(url) = failed_uri {
+                                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                                        let _ = args.WebErrorStatus(&mut status);
+                                        let _ = app_for_frame.emit_to(
+                                            "main",
+                                            "codev:web-frame-nav-failed",
+                                            WebFrameNavFailedPayload {
+                                                url,
+                                                error_status: status.0,
+                                            },
+                                        );
+                                    }
                                 }
                                 Ok(())
                             })),
@@ -397,8 +545,9 @@ fn show_main_window(app: &tauri::AppHandle) {
 }
 
 fn quit_app(app: &tauri::AppHandle) {
-    let _ = pi_agent::pi_agent_close_all(app.state());
-    let _ = codex_agent::codex_agent_close(app.state(), None);
+    if let Some(state) = app.try_state::<agent_host::AgentHostState>() {
+        state.shutdown();
+    }
     app.exit(0);
 }
 
@@ -562,17 +711,20 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .setup(move |_app| {
+            if let Ok(dir) = _app.path().app_data_dir() {
+                let _ = _app.state::<app_db::AppDbState>().init_dir(&dir);
+            }
             if let Err(error) = install_tray(_app.handle()) {
                 log::warn!("[Codev] tray icon unavailable: {error}");
             }
-            if let Some(main) = _app.get_webview_window("main") {
+            if let Some(_main) = _app.get_webview_window("main") {
                 #[cfg(target_os = "windows")]
                 {
                     // Reinstall native resize borders after the child webview is created.
-                    main.set_resizable(true)?;
-                    let _ = disable_browser_accelerator_keys(&main);
-                    let _ = guard_webview_navigation(&main);
-                    keep_main_webview_on_minimize(_app.handle(), &main);
+                    _main.set_resizable(true)?;
+                    let _ = disable_browser_accelerator_keys(&_main);
+                    let _ = guard_webview_navigation(&_main);
+                    keep_main_webview_on_minimize(_app.handle(), &_main);
                 }
             }
             Ok(())
@@ -580,11 +732,13 @@ pub fn run() {
         .manage(pty::PtyState::default())
         .manage(fs::watch::FsWatchState::default())
         .manage(fs::search::SearchState::default())
+        .manage(fs::properties::PropertiesScanState::default())
         .manage(fs::transfer::TransferState::default())
         .manage(history::HistoryState::default())
-        .manage(pi_agent::PiAgentState::default())
-        .manage(codex_agent::CodexAgentState::default())
+        .manage(app_db::AppDbState::default())
+        .manage(agent_host::AgentHostState::default())
         .manage(voice::VoiceState::default())
+        .manage(web::WebChildState::default())
         .manage(fs::grep::ContentSearchState::default())
         .manage(PendingOpenTargets::default())
         .manage({
@@ -619,10 +773,18 @@ pub fn run() {
             fs::file::fs_read_full_text_lines,
             fs::file::fs_find_text,
             fs::file::fs_replace_text,
+            fs::parquet::fs_read_parquet_metadata,
+            fs::parquet::fs_read_parquet_window,
+            fs::parquet::fs_read_parquet_row_detail,
+            fs::parquet::fs_read_parquet_full_rows,
+            fs::parquet::fs_find_parquet,
             fs::file::fs_allow_asset,
             fs::file::fs_write_file,
             fs::file::fs_stat,
             fs::file::fs_canonicalize,
+            fs::properties::fs_properties_inspect,
+            fs::properties::fs_properties_scan_start,
+            fs::properties::fs_properties_scan_cancel,
             fs::mutate::fs_create_file,
             fs::mutate::fs_create_dir,
             fs::mutate::fs_rename,
@@ -652,67 +814,27 @@ pub fn run() {
             history::history_commands,
             history::history_record,
             history::history_list,
-            pi_agent::pi_agent_probe,
-            codex_agent::codex_agent_start,
-            codex_agent::codex_agent_send,
-            codex_agent::codex_agent_close,
-            codex_agent::codex_agent_ready,
-            codex_agent::codex_agent_prepare_switch,
-            codex_agent::resources::codex_resources_list,
-            codex_agent::resources::codex_resources_save,
-            codex_agent::resources::codex_resources_delete,
-            codex_agent::resources::codex_resources_models,
-            codex_agent::usage::codex_agent_read_usage,
-            codex_agent::resources::codex_resources_rollback,
-            codex_agent::resources::codex_resources_probe,
-            codex_agent::resources::codex_resources_read_instructions,
-            codex_agent::resources::codex_resources_write_instructions,
+            app_db::app_db_notepad_load,
+            app_db::app_db_notepad_save,
+            app_db::app_db_ui_load_all,
+            app_db::app_db_ui_set,
+            agent_host::agent_host_bootstrap,
+            agent_host::pi_rust_open_login,
+            agent_host::codev_install_stamp,
             voice::voice_config_list,
             voice::voice_config_read_secret,
             voice::voice_config_save,
             voice::voice_config_copy_to_codex,
             voice::voice_asr_start,
             voice::voice_tts_start,
-            git::git_snapshot,
-            git::git_diff,
-            git::git_stage,
-            git::git_commit,
-            git::git_log,
-            git::git_fetch,
-            git::git_tracking,
-            git::git_pull,
-            git::git_push,
-            browser::browser_show,
-            browser::browser_set_bounds,
-            browser::browser_reload,
-            browser::browser_inspect,
-            browser::browser_hide,
-            browser::browser_close,
-            pi_agent::pi_agent_list_sessions,
-            pi_agent::pi_agent_delete_session,
-            pi_agent::pi_agent_read_models,
-            pi_agent::pi_agent_write_models,
-            pi_agent::pi_agent_read_prompts,
-            pi_agent::pi_agent_write_prompt,
-            pi_agent::pi_agent_read_session,
-            pi_agent::pi_agent_clone_session,
-            pi_agent::pi_agent_append_session,
-            pi_agent::pi_agent_truncate_session,
-            pi_agent::pi_agent_list_models,
-            pi_agent::pi_agent_list_subagent_runs,
-            pi_agent::pi_agent_start,
-            pi_agent::pi_agent_send,
-            pi_agent::pi_agent_close,
-            pi_agent::pi_agent_close_all,
-            pi_agent::pi_agent_watch_sessions,
-            codex_agent::codex_agent_watch_sessions,
-            codex_agent::codex_agent_export,
-            pi_agent::assets::pi_agent_list_assets,
-            pi_agent::assets::pi_agent_list_package_specs,
-            pi_agent::assets::pi_agent_install_package,
-            pi_agent::pi_agent_home_dir,
-            pi_agent::codev_install_stamp,
             github::github_latest_release,
+            web::web_probe_url,
+            web::web_child_sync,
+            web::web_child_navigate,
+            web::web_child_reload,
+            web::web_child_history,
+            web::web_child_close,
+            web::web_child_prune,
             codev_quit,
         ])
         .build(tauri::generate_context!())
@@ -741,6 +863,11 @@ pub fn run() {
                         .collect();
                     let target = resolve_launch_target(entries);
                     queue_open_target(_app, target);
+                }
+                tauri::RunEvent::Exit => {
+                    if let Some(state) = _app.try_state::<agent_host::AgentHostState>() {
+                        state.shutdown();
+                    }
                 }
                 _ => {}
             }

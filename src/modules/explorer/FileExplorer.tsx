@@ -5,6 +5,7 @@ import {
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuShortcut,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import {
@@ -12,6 +13,7 @@ import {
   FileAddIcon,
   Folder01Icon,
   FolderAddIcon,
+  GitBranchIcon,
   PlusSignIcon,
   Refresh01Icon,
   Search01Icon,
@@ -30,17 +32,20 @@ import {
   useRef,
   useState,
 } from "react";
-import { RootGitButton } from "@/modules/git/RootGitButton";
+import { usePreferencesStore } from "@/modules/settings/preferences";
 import { useT } from "@/lib/i18n";
 import { currentWorkspaceEnv } from "@/modules/workspace";
 import { copyToClipboard } from "./lib/contextActions";
 import { COMPACT_CONTENT, COMPACT_ITEM } from "./lib/menuItemClass";
 import { RootTree, type RootTreeHandle, type RootTreeProps } from "./RootTree";
+import { ExplorerSearch, type ExplorerSearchHandle } from "./ExplorerSearch";
+import { useGlobalShortcuts } from "@/modules/shortcuts";
 import { folderIconUrl } from "./lib/iconResolver";
 import { useFileTransfer } from "./lib/useFileTransfer";
 import { useSelectedFileMeta } from "./lib/useSelectedFileMeta";
 import { useWorkspaceFolderDrop } from "./lib/useWorkspaceFolderDrop";
 import { ExplorerStatusBar } from "./ExplorerStatusBar";
+import { ExplorerPropertiesDialog } from "./ExplorerPropertiesDialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { InlineInput } from "./InlineInput";
 import { cacheRenamedExpansion } from "./lib/useFileTree";
@@ -154,7 +159,8 @@ function EmptyExplorerContextMenu({
       <ContextMenuContent className={COMPACT_CONTENT}>
         {onPaste ? (
           <ContextMenuItem className={COMPACT_ITEM} onSelect={onPaste}>
-            {t("Paste")}
+            <span>{t("Paste")}</span>
+            <ContextMenuShortcut>Ctrl+V</ContextMenuShortcut>
           </ContextMenuItem>
         ) : null}
         <ContextMenuItem className={COMPACT_ITEM} onSelect={onAddFolder}>
@@ -183,8 +189,10 @@ function RootSection({
   onCreateFile,
   onCreateFolder,
   onAddFolder,
+  onSearchInFolder,
   onOpenTerminal,
   onPaste,
+  onShowProperties,
   open,
   onOpenChange,
   pathDropTarget,
@@ -206,8 +214,10 @@ function RootSection({
   onCreateFile: () => void;
   onCreateFolder: () => void;
   onAddFolder: () => void;
+  onSearchInFolder?: () => void;
   onOpenTerminal?: () => void;
   onPaste?: () => void;
+  onShowProperties?: () => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   pathDropTarget?: RootTreeProps["pathDropTarget"];
@@ -250,7 +260,7 @@ function RootSection({
           <div
             {...reorderHeaderProps}
             data-root-reorder-header=""
-            className={`relative flex h-7 shrink-0 cursor-pointer items-center gap-1 overflow-hidden border-b border-l-2 px-2 text-xs font-medium select-none hover:bg-accent/70 ${selected ? "border-primary bg-primary/12 ring-1 ring-inset ring-primary/80" : "border-border/60"}`}
+            className={`group/root relative flex h-7 shrink-0 cursor-pointer items-center gap-1 overflow-hidden border-b border-l-2 px-2 text-xs font-medium select-none hover:bg-accent/70 ${selected ? "border-primary bg-primary/12 ring-1 ring-inset ring-primary/80" : "border-border/60"}`}
             style={{
               borderLeftColor: color,
               color: "var(--foreground)",
@@ -315,7 +325,6 @@ function RootSection({
                 {basename(root) || root}
               </span>
             )}
-            {onOpenGit && <RootGitButton root={root} onOpen={onOpenGit} />}
             <button
               type="button"
               data-root-remove=""
@@ -336,6 +345,44 @@ function RootSection({
           </div>
         </ContextMenuTrigger>
         <ContextMenuContent className={COMPACT_CONTENT}>
+          {onSearchInFolder ? (
+            <ContextMenuItem
+              className={COMPACT_ITEM}
+              onSelect={onSearchInFolder}
+            >
+              在此文件夹中搜索
+            </ContextMenuItem>
+          ) : null}
+          {onOpenTerminal ? (
+            <ContextMenuItem className={COMPACT_ITEM} onSelect={onOpenTerminal}>
+              {t("New terminal")}
+            </ContextMenuItem>
+          ) : null}
+          <AgentProjectMenuItems cwd={root} />
+          <ContextMenuItem className={COMPACT_ITEM} onSelect={onAddFolder}>
+            {t("Add folder to workspace")}
+          </ContextMenuItem>
+          {onOpenGit ? (
+            <ContextMenuItem
+              className={COMPACT_ITEM}
+              onSelect={() => onOpenGit(root)}
+            >
+              Git 管理…
+            </ContextMenuItem>
+          ) : null}
+          <ContextMenuItem
+            className={COMPACT_ITEM}
+            onSelect={() =>
+              void revealItemInDir(root).catch((error) =>
+                toast.error("无法在文件管理器中显示", {
+                  description: String(error),
+                }),
+              )
+            }
+          >
+            {t("Reveal in Finder")}
+          </ContextMenuItem>
+          <ContextMenuSeparator className="my-0.5" />
           <ContextMenuItem
             className={COMPACT_ITEM}
             onSelect={() => {
@@ -354,7 +401,12 @@ function RootSection({
           >
             {t("New folder")}
           </ContextMenuItem>
-          <ContextMenuSeparator className="my-0.5" />
+          {onPaste ? (
+            <ContextMenuItem className={COMPACT_ITEM} onSelect={onPaste}>
+              <span>{t("Paste")}</span>
+              <ContextMenuShortcut>Ctrl+V</ContextMenuShortcut>
+            </ContextMenuItem>
+          ) : null}
           <ContextMenuItem
             className={COMPACT_ITEM}
             disabled={!canRename}
@@ -362,36 +414,18 @@ function RootSection({
           >
             {t("Rename")}
           </ContextMenuItem>
-          {onPaste ? (
-            <ContextMenuItem className={COMPACT_ITEM} onSelect={onPaste}>
-              {t("Paste")}
-            </ContextMenuItem>
-          ) : null}
-          <ContextMenuItem className={COMPACT_ITEM} onSelect={onAddFolder}>
-            {t("Add folder to workspace")}
-          </ContextMenuItem>
-          <AgentProjectMenuItems cwd={root} />
-          {onOpenTerminal ? (
-            <ContextMenuItem className={COMPACT_ITEM} onSelect={onOpenTerminal}>
-              {t("New terminal")}
-            </ContextMenuItem>
-          ) : null}
           <ContextMenuSeparator className="my-0.5" />
           <ContextMenuItem className={COMPACT_ITEM} onSelect={onCopy}>
             {t("Copy Path")}
           </ContextMenuItem>
-          <ContextMenuItem
-            className={COMPACT_ITEM}
-            onSelect={() =>
-              void revealItemInDir(root).catch((error) =>
-                toast.error("无法在文件管理器中显示", {
-                  description: String(error),
-                }),
-              )
-            }
-          >
-            {t("Reveal in Finder")}
-          </ContextMenuItem>
+          {onShowProperties ? (
+            <ContextMenuItem
+              className={COMPACT_ITEM}
+              onSelect={onShowProperties}
+            >
+              属性
+            </ContextMenuItem>
+          ) : null}
           <ContextMenuSeparator className="my-0.5" />
           <ContextMenuItem className={COMPACT_ITEM} onSelect={onRemove}>
             {t("Remove from workspace")}
@@ -419,10 +453,13 @@ export const FileExplorer = memo(
     ref,
   ) {
     const t = useT();
+    const gitUiEnabled = usePreferencesStore((s) => s.gitUiEnabled);
+    const activeGitHandler = gitUiEnabled ? onOpenGit : undefined;
     const storedRootCollapsed = useRef(readFileTreeRootCollapsed());
     const [collapsedRoots, setCollapsedRoots] = useState<Set<string>>(
       () => storedRootCollapsed.current.keys,
     );
+    const [propertiesPath, setPropertiesPath] = useState<string | null>(null);
     const knownCollapsedRoots = useRef(
       new Set(storedRootCollapsed.current.keys),
     );
@@ -557,7 +594,6 @@ export const FileExplorer = memo(
           kind,
           sequence: system?.sequence ?? externalClipboard?.sequence ?? 0,
         });
-        toast.success(`已复制 ${uniquePaths.length} 项`);
       },
       [
         detectClipboardKind,
@@ -582,7 +618,6 @@ export const FileExplorer = memo(
           kind,
           sequence: system?.sequence ?? externalClipboard?.sequence ?? 0,
         });
-        toast.success(`已剪切 ${uniquePaths.length} 项`);
       },
       [
         detectClipboardKind,
@@ -664,6 +699,22 @@ export const FileExplorer = memo(
             );
             toDir = stat.kind === "dir" ? destination : parentPath(destination);
           }
+          const norm = (value: string) =>
+            value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+          const normDest = norm(toDir);
+          const includesSelf = pending.paths.some(
+            (source) => norm(source) === normDest,
+          );
+          if (includesSelf) {
+            if (pending.mode === "move") {
+              toast.info("项目已在当前目录中");
+              return;
+            }
+            const parent = parentPath(toDir);
+            if (norm(parent) !== normDest) {
+              toDir = parent;
+            }
+          }
           const result = await transfer.start(
             pending.paths,
             toDir,
@@ -732,19 +783,23 @@ export const FileExplorer = memo(
     }, [transfer.event]);
 
     /** 直接打开系统目录选择器并把所选目录加入工作区。 */
-    const requestAddFolder = useCallback(() => {
-      void open({
-        directory: true,
-        multiple: false,
-        title: t("Select folder"),
-      })
-        .then((result) => {
-          if (typeof result === "string") onAddRoot(result.replace(/\\/g, "/"));
+    const requestAddFolder = useCallback(
+      (defaultPath?: unknown) => {
+        void open({
+          directory: true,
+          multiple: false,
+          defaultPath: typeof defaultPath === "string" ? defaultPath : undefined,
+          title: t("Select folder"),
         })
-        .catch((cause) => {
-          console.error("[Codev] folder picker failed:", cause);
-        });
-    }, [onAddRoot, t]);
+          .then((result) => {
+            if (typeof result === "string") onAddRoot(result.replace(/\\/g, "/"));
+          })
+          .catch((cause) => {
+            console.error("[Codev] folder picker failed:", cause);
+          });
+      },
+      [onAddRoot, t],
+    );
 
     /** 更新整个侧栏共享的 Ctrl/⌘ 多选路径集合。 */
     const selectPath = useCallback((path: string, multi: boolean) => {
@@ -876,10 +931,61 @@ export const FileExplorer = memo(
       [onSetActiveRoot, roots],
     );
 
-    /** 在当前项目根打开文件搜索。 */
+    const [searchOpen, setSearchOpen] = useState(false);
+    const [searchActive, setSearchActive] = useState(false);
+    const [searchScope, setSearchScope] = useState<string | null>(null);
+    const searchRef = useRef<ExplorerSearchHandle>(null);
+
+    const searchRoot = searchScope ?? activeRoot ?? roots[0] ?? null;
+
+    const searchScopeLabel = (() => {
+      if (!searchRoot) return undefined;
+      const norm = searchRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+      const owner = roots.find((r) => {
+        const rn = r.replace(/\\/g, "/").replace(/\/+$/, "");
+        return norm === rn || norm.startsWith(`${rn}/`);
+      });
+      if (!owner) return basename(searchRoot) || searchRoot;
+      const on = owner.replace(/\\/g, "/").replace(/\/+$/, "");
+      const base = basename(owner) || owner;
+      if (norm === on) return base;
+      return `${base}/${norm.slice(on.length + 1)}`;
+    })();
+
+    const openSearchInFolder = useCallback((dirPath?: string | null) => {
+      setSearchScope(dirPath ?? null);
+      setSearchOpen(true);
+      requestAnimationFrame(() => searchRef.current?.focus());
+    }, []);
+
+    /** 在当前选中的目录（或项目根）打开文件搜索。 */
     const focusActiveSearch = useCallback(() => {
-      getActiveTree()?.focusSearch();
-    }, [getActiveTree]);
+      if (selectedPaths.length === 1) {
+        const chosen = selectedPaths[0];
+        if (roots.includes(chosen)) {
+          openSearchInFolder(chosen);
+          return;
+        }
+        for (const handle of treeRefs.current.values()) {
+          const dir = handle.selectedDir();
+          if (dir) {
+            openSearchInFolder(dir);
+            return;
+          }
+        }
+      }
+      openSearchInFolder(activeRoot ?? roots[0] ?? null);
+    }, [activeRoot, openSearchInFolder, roots, selectedPaths]);
+
+    useGlobalShortcuts({
+      "explorer.search": () => {
+        if (searchRef.current?.isFocused()) {
+          setSearchOpen(false);
+          return;
+        }
+        focusActiveSearch();
+      },
+    });
 
     /** 在当前项目根创建文件。 */
     const createActiveFile = useCallback(() => {
@@ -908,9 +1014,9 @@ export const FileExplorer = memo(
           const active = document.activeElement;
           return active instanceof Node && c.contains(active);
         },
-        focusSearch: () => getActiveTree()?.focusSearch(),
+        focusSearch: () => focusActiveSearch(),
       }),
-      [getActiveTree],
+      [focusActiveSearch, getActiveTree],
     );
 
     return (
@@ -1004,6 +1110,28 @@ export const FileExplorer = memo(
               >
                 <HugeiconsIcon icon={PlusSignIcon} size={13} strokeWidth={2} />
               </Button>
+              {activeGitHandler && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-6 text-muted-foreground hover:text-foreground disabled:opacity-35"
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    const target = activeRoot ?? roots[0];
+                    if (target) activeGitHandler(target);
+                  }}
+                  disabled={roots.length === 0}
+                  title="打开 Git 工作台"
+                  aria-label="打开 Git 工作台"
+                >
+                  <HugeiconsIcon
+                    icon={GitBranchIcon}
+                    size={13}
+                    strokeWidth={2}
+                  />
+                </Button>
+              )}
             </div>
           </ContextMenuTrigger>
           <ContextMenuContent className={COMPACT_CONTENT}>
@@ -1012,7 +1140,8 @@ export const FileExplorer = memo(
                 className={COMPACT_ITEM}
                 onSelect={() => void pasteClipboard(activeRoot)}
               >
-                {t("Paste")}
+                <span>{t("Paste")}</span>
+                <ContextMenuShortcut>Ctrl+V</ContextMenuShortcut>
               </ContextMenuItem>
             ) : null}
             <ContextMenuItem
@@ -1046,6 +1175,35 @@ export const FileExplorer = memo(
             ) : null}
           </ContextMenuContent>
         </ContextMenu>
+
+        {searchRoot ? (
+          <ExplorerSearch
+            ref={searchRef}
+            rootPath={searchRoot}
+            scopeLabel={searchScopeLabel}
+            onClearScope={
+              searchScope && activeRoot && searchScope !== activeRoot
+                ? () => setSearchScope(activeRoot)
+                : undefined
+            }
+            onOpenFile={treeProps.onOpenFile}
+            onRevealDirectory={(path) => {
+              setSearchOpen(false);
+              revealSearchDirectory(path);
+            }}
+            open={searchOpen}
+            onRequestClose={() => setSearchOpen(false)}
+            onActiveChange={setSearchActive}
+            onRevealInTerminal={treeProps.onRevealInTerminal}
+            onAddAsRoot={onAddRoot}
+            onCopyPaths={copyPaths}
+            onCutPaths={cutPaths}
+            clipboardAvailable={pasteAvailable}
+            onPasteTo={(path) => void pasteClipboard(path)}
+            selectedPaths={selectedPaths}
+            onSelectPath={selectPath}
+          />
+        ) : null}
 
         {roots.length === 0 ? (
           <ContextMenu>
@@ -1086,7 +1244,10 @@ export const FileExplorer = memo(
                 : undefined
             }
           >
-            <div className="min-h-0 min-w-0 flex-1" data-explorer-empty="">
+            <div
+              className={`min-h-0 min-w-0 flex-1 ${searchActive ? "hidden" : ""}`}
+              data-explorer-empty=""
+            >
               <ScrollArea className="explorer-scroll-flow h-full min-h-0 min-w-0">
                 <div className="min-w-0">
                   {roots.map((root, index) => (
@@ -1105,7 +1266,7 @@ export const FileExplorer = memo(
                       onRevealPath={revealRootPath}
                       onActivate={() => onSetActiveRoot(root)}
                       onSelectRoot={() => selectRoot(root)}
-                      onOpenGit={onOpenGit}
+                      onOpenGit={activeGitHandler}
                       onRemove={() => removeRoot(root)}
                       onCopy={() => void copyToClipboard(root)}
                       onRename={(name) => void renameRoot(root, name)}
@@ -1115,7 +1276,8 @@ export const FileExplorer = memo(
                       onCreateFolder={() =>
                         treeRefs.current.get(root)?.createFolder()
                       }
-                      onAddFolder={requestAddFolder}
+                      onAddFolder={() => requestAddFolder(root)}
+                      onSearchInFolder={() => openSearchInFolder(root)}
                       onOpenTerminal={
                         treeProps.onRevealInTerminal
                           ? () => treeProps.onRevealInTerminal?.(root)
@@ -1126,6 +1288,7 @@ export const FileExplorer = memo(
                           ? () => void pasteClipboard(root)
                           : undefined
                       }
+                      onShowProperties={() => setPropertiesPath(root)}
                       open={!collapsedRoots.has(rootCollapseKey(root))}
                       onOpenChange={(nextOpen) => setRootOpen(root, nextOpen)}
                       pathDropTarget={treeProps.pathDropTarget}
@@ -1141,6 +1304,7 @@ export const FileExplorer = memo(
                         selectedPaths={selectedPaths}
                         onSelectPath={selectPath}
                         onActivateRoot={() => onSetActiveRoot(root)}
+                        onSearchInFolder={openSearchInFolder}
                         showToolbar={false}
                         {...treeProps}
                         onPathRenamed={handleTreePathRenamed}
@@ -1150,6 +1314,9 @@ export const FileExplorer = memo(
                         onCopyPaths={copyPaths}
                         onCutPaths={cutPaths}
                         onDeletePaths={deletePaths}
+                        onShowProperties={(targetPath) =>
+                          setPropertiesPath(targetPath)
+                        }
                         clipboardAvailable={pasteAvailable}
                         onPasteTo={(path) => void pasteClipboard(path)}
                         sharedScroll
@@ -1177,6 +1344,10 @@ export const FileExplorer = memo(
           onCancel={() => void transfer.cancel()}
           onUndo={() => void transfer.undo()}
           onClear={transfer.clear}
+        />
+        <ExplorerPropertiesDialog
+          path={propertiesPath}
+          onClose={() => setPropertiesPath(null)}
         />
       </div>
     );

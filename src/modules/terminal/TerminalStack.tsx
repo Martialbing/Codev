@@ -1,5 +1,3 @@
-import { WorkbenchContent } from "@/modules/plugins/workbench/WorkbenchContent";
-import { useWorkbench } from "@/modules/plugins/workbench/store";
 import type { Tab } from "@/modules/tabs";
 import type { SearchAddon } from "@xterm/addon-search";
 import {
@@ -90,7 +88,6 @@ export function TerminalStack({
     onRename(rename.id, rename.text.trim());
     setRename(null);
   };
-  const workbench = useWorkbench();
   const terminals = useMemo(() => selectLiveTerminals(tabs), [tabs]);
   const multi = viewSlots.length > 1;
   const [titleHover, setTitleHover] = useState<number | null>(null);
@@ -210,7 +207,7 @@ export function TerminalStack({
           ? activeId
           : (tabs[0]?.id ?? null),
       ];
-  const grid = terminalGrid(displaySlots, viewportWidth >= 1200);
+  const grid = terminalGrid(displaySlots, viewportWidth);
   const positions = [
     ...terminals.map((terminal) => {
       const position = grid.slots.indexOf(terminal.id);
@@ -289,9 +286,7 @@ export function TerminalStack({
     >
       {terminals.map((t) => {
         const position = grid.slots.indexOf(t.id);
-        const collected =
-          workbench.visible && !!workbench.targets[`terminal:${t.id}`];
-        const tabVisible = (visible && position >= 0) || collected;
+        const tabVisible = visible && position >= 0;
         return (
           <div
             key={t.id}
@@ -423,21 +418,13 @@ export function TerminalStack({
               </div>
             )}
             <div className="min-h-0 flex-1">
-              <WorkbenchContent
-                source={{
-                  kind: "terminal",
-                  id: String(t.id),
-                  title: labelFor(t),
-                }}
-              >
-                <PaneTreeView
-                  node={t.paneTree}
-                  tabVisible={tabVisible}
-                  activeLeafId={t.id === activeId ? t.activeLeafId : -1}
-                  onFocusLeaf={(leafId) => onFocusLeaf(t.id, leafId)}
-                  getBundle={getBundle}
-                />
-              </WorkbenchContent>
+              <PaneTreeView
+                node={t.paneTree}
+                tabVisible={tabVisible}
+                activeLeafId={t.id === activeId ? t.activeLeafId : -1}
+                onFocusLeaf={(leafId) => onFocusLeaf(t.id, leafId)}
+                getBundle={getBundle}
+              />
             </div>
           </div>
         );

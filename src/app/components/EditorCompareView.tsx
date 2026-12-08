@@ -7,8 +7,10 @@ import { cn } from "@/lib/utils";
 import { EditorStack, type EditorPaneHandle } from "@/modules/editor";
 import { MarkdownStack } from "@/modules/markdown";
 import { HtmlStack } from "@/modules/html";
-import { GitDiffView } from "@/modules/git/GitDiffView";
-import { GitHistoryView } from "@/modules/git/GitHistoryView";
+import { WebStack } from "@/modules/web";
+import { VcsDiffView } from "@/modules/vcs/VcsDiffView";
+import { VcsHistoryView } from "@/modules/vcs/VcsHistoryView";
+import type { OpenVcsDiffInput } from "@/modules/vcs/VcsPanel";
 import { ReaderContextMenu } from "@/modules/editor/ReaderContextMenu";
 import { TabBar } from "@/modules/tabs";
 import type { Tab } from "@/modules/tabs";
@@ -24,7 +26,9 @@ type EditorGroupProps = {
   labelScopeTabs: Tab[];
   onSelect: (id: number) => void;
   onClose: (id: number) => void;
+  onCloseTabsToLeft: (groupIds: number[], id: number) => void;
   onCloseTabsToRight: (groupIds: number[], id: number) => void;
+  onCloseAllTabs: (groupIds: number[], id: number) => void;
   onPin: (id: number) => void;
   onRename: (id: number, title: string) => void;
   onReorder: (fromId: number, toGapIndex: number) => void;
@@ -38,8 +42,10 @@ type EditorGroupProps = {
   onDirtyChange: (id: number, dirty: boolean) => void;
   onSetMarkdownView: (id: number, mode: "rendered" | "raw") => void;
   onSetHtmlView: (id: number, mode: "rendered" | "raw") => void;
+  onNavigateWebTab: (id: number, url: string) => void;
   onFocusSearch: () => void;
   onFocusEditor: (id: number) => void;
+  onOpenGitDiff?: (input: OpenVcsDiffInput) => void;
 };
 
 /** 渲染一个拥有独立标签栏和阅览器堆栈的编辑器组。 */
@@ -51,7 +57,9 @@ function EditorGroup({
   labelScopeTabs,
   onSelect,
   onClose,
+  onCloseTabsToLeft,
   onCloseTabsToRight,
+  onCloseAllTabs,
   onPin,
   onRename,
   onReorder,
@@ -61,8 +69,10 @@ function EditorGroup({
   onDirtyChange,
   onSetMarkdownView,
   onSetHtmlView,
+  onNavigateWebTab,
   onFocusSearch,
   onFocusEditor,
+  onOpenGitDiff,
 }: EditorGroupProps) {
   const activeTab = tabs.find((tab) => tab.id === activeId);
   const showEditorStack =
@@ -73,6 +83,7 @@ function EditorGroup({
     activeTab?.kind === "markdown" && activeTab.viewMode === "rendered";
   const showHtmlStack =
     activeTab?.kind === "html" && activeTab.viewMode === "rendered";
+  const showWebStack = activeTab?.kind === "web";
   const showGitDiff = activeTab?.kind === "git-diff";
   const showGitHistory = activeTab?.kind === "git-history";
   const htmlHandles = useRef(new Map<number, EditorPaneHandle>());
@@ -103,8 +114,20 @@ function EditorGroup({
             activeId={activeId}
             onSelect={onSelect}
             onClose={onClose}
+            onCloseTabsToLeft={(id) =>
+              onCloseTabsToLeft(
+                tabs.map((tab) => tab.id),
+                id,
+              )
+            }
             onCloseTabsToRight={(id) =>
               onCloseTabsToRight(
+                tabs.map((tab) => tab.id),
+                id,
+              )
+            }
+            onCloseAllTabs={(id) =>
+              onCloseAllTabs(
                 tabs.map((tab) => tab.id),
                 id,
               )
@@ -171,14 +194,38 @@ function EditorGroup({
               onSetMarkdownView={onSetMarkdownView}
             />
           </div>
+          <div
+            className={cn(
+              "absolute inset-0",
+              showWebStack ? "pointer-events-auto" : "pointer-events-none",
+            )}
+          >
+            <WebStack
+              tabs={tabs}
+              activeId={activeId}
+              onNavigateWebTab={onNavigateWebTab}
+            />
+          </div>
           {showGitHistory && activeTab?.kind === "git-history" && (
             <div className="absolute inset-0">
-              <GitHistoryView commits={activeTab.commits} />
+              <VcsHistoryView
+                repoRoot={activeTab.repoRoot}
+                initialCommits={activeTab.commits}
+                onOpenDiff={onOpenGitDiff}
+              />
             </div>
           )}
           {showGitDiff && activeTab?.kind === "git-diff" && (
             <div className="absolute inset-0">
-              <GitDiffView diff={activeTab.diff} />
+              <VcsDiffView
+                key={activeTab.id}
+                repoRoot={activeTab.repoRoot}
+                path={activeTab.path}
+                diff={activeTab.diff}
+                staged={activeTab.staged}
+                conflict={activeTab.conflict}
+                commitHash={activeTab.commitHash}
+              />
             </div>
           )}
         </div>
@@ -196,7 +243,9 @@ type Props = {
   onSelectPrimary: (id: number) => void;
   onSelectSecondary: (id: number) => void;
   onClose: (id: number) => void;
+  onCloseTabsToLeft: (groupIds: number[], id: number) => void;
   onCloseTabsToRight: (groupIds: number[], id: number) => void;
+  onCloseAllTabs: (groupIds: number[], id: number) => void;
   onPin: (id: number) => void;
   onRename: (id: number, title: string) => void;
   onReorderPrimary: (fromId: number, toGapIndex: number) => void;
@@ -211,8 +260,10 @@ type Props = {
   onDirtyChange: (id: number, dirty: boolean) => void;
   onSetMarkdownView: (id: number, mode: "rendered" | "raw") => void;
   onSetHtmlView: (id: number, mode: "rendered" | "raw") => void;
+  onNavigateWebTab: (id: number, url: string) => void;
   onFocusSearch: () => void;
   onFocusEditor: (id: number) => void;
+  onOpenGitDiff?: (input: OpenVcsDiffInput) => void;
 };
 
 /** 在中央区域渲染单栏或固定双栏的编辑器布局。 */
@@ -225,7 +276,9 @@ export function EditorCompareView({
   onSelectPrimary,
   onSelectSecondary,
   onClose,
+  onCloseTabsToLeft,
   onCloseTabsToRight,
+  onCloseAllTabs,
   onPin,
   onRename,
   onReorderPrimary,
@@ -236,8 +289,10 @@ export function EditorCompareView({
   onDirtyChange,
   onSetMarkdownView,
   onSetHtmlView,
+  onNavigateWebTab,
   onFocusSearch,
   onFocusEditor,
+  onOpenGitDiff,
 }: Props) {
   const labelScopeTabs = [...primaryTabs, ...secondaryTabs];
   const primary = (
@@ -249,7 +304,9 @@ export function EditorCompareView({
       labelScopeTabs={labelScopeTabs}
       onSelect={onSelectPrimary}
       onClose={onClose}
+      onCloseTabsToLeft={onCloseTabsToLeft}
       onCloseTabsToRight={onCloseTabsToRight}
+      onCloseAllTabs={onCloseAllTabs}
       onPin={onPin}
       onRename={onRename}
       onReorder={onReorderPrimary}
@@ -259,8 +316,10 @@ export function EditorCompareView({
       onDirtyChange={onDirtyChange}
       onSetMarkdownView={onSetMarkdownView}
       onSetHtmlView={onSetHtmlView}
+      onNavigateWebTab={onNavigateWebTab}
       onFocusSearch={onFocusSearch}
       onFocusEditor={onFocusEditor}
+      onOpenGitDiff={onOpenGitDiff}
     />
   );
 
@@ -273,7 +332,9 @@ export function EditorCompareView({
       labelScopeTabs={labelScopeTabs}
       onSelect={onSelectSecondary}
       onClose={onClose}
+      onCloseTabsToLeft={onCloseTabsToLeft}
       onCloseTabsToRight={onCloseTabsToRight}
+      onCloseAllTabs={onCloseAllTabs}
       onPin={onPin}
       onRename={onRename}
       onReorder={onReorderSecondary}
@@ -283,8 +344,10 @@ export function EditorCompareView({
       onDirtyChange={onDirtyChange}
       onSetMarkdownView={onSetMarkdownView}
       onSetHtmlView={onSetHtmlView}
+      onNavigateWebTab={onNavigateWebTab}
       onFocusSearch={onFocusSearch}
       onFocusEditor={onFocusEditor}
+      onOpenGitDiff={onOpenGitDiff}
     />
   );
 

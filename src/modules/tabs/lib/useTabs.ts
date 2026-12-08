@@ -22,6 +22,7 @@ import {
   useState,
 } from "react";
 import { replacePathPrefix } from "@/lib/pathPrefix";
+import { normalizeWebUrl, webTabTitle } from "@/modules/web/url";
 
 // Matches the renderer slot pool size — over this we'd evict an active leaf.
 export const MAX_PANES_PER_TAB = 4;
@@ -88,6 +89,9 @@ export type GitDiffTab = TabBase & {
   path: string;
   repoRoot: string;
   diff: string;
+  staged?: boolean;
+  conflict?: boolean;
+  commitHash?: string;
 };
 
 export type GitHistoryTab = TabBase & {
@@ -95,13 +99,14 @@ export type GitHistoryTab = TabBase & {
   kind: "git-history";
   title: string;
   repoRoot: string;
-  commits: {
-    hash: string;
-    subject: string;
-    author: string;
-    date: string;
-    refs: string;
-  }[];
+  commits: import("@/modules/vcs/types").VcsCommit[];
+};
+
+export type WebTab = TabBase & {
+  id: number;
+  kind: "web";
+  title: string;
+  url: string;
 };
 
 export type Tab =
@@ -110,7 +115,8 @@ export type Tab =
   | MarkdownTab
   | HtmlTab
   | GitDiffTab
-  | GitHistoryTab;
+  | GitHistoryTab
+  | WebTab;
 
 /** 递归更新终端分屏树内受目录重命名影响的工作目录。 */
 function rebasePaneCwds(node: PaneNode, from: string, to: string): PaneNode {
@@ -132,7 +138,7 @@ function rebasePaneCwds(node: PaneNode, from: string, to: string): PaneNode {
 export function rebaseTabPaths(tabs: Tab[], from: string, to: string): Tab[] {
   let changed = false;
   const next = tabs.map((tab) => {
-    if (tab.kind === "git-history") return tab;
+    if (tab.kind === "git-history" || tab.kind === "web") return tab;
     if (tab.kind === "terminal") {
       const paneTree = rebasePaneCwds(tab.paneTree, from, to);
       const cwd = tab.cwd ? replacePathPrefix(tab.cwd, from, to) : tab.cwd;
@@ -153,6 +159,7 @@ export type TabPatch = Partial<{
   title: string;
   cwd: string;
   path: string;
+  url: string;
   dirty: boolean;
   /** Empty string resets a terminal tab to its cwd-derived name. */
   customTitle: string;
@@ -251,6 +258,39 @@ export function planHtmlTabOpen(
         path,
         viewMode: "rendered",
         dirty: false,
+      },
+    ],
+    tabId,
+  };
+}
+
+/** 规划内嵌网页标签，自动补全 URL 并支持按当前空间去重激活。 */
+export function planWebTabOpen(
+  tabs: Tab[],
+  rawUrl: string,
+  spaceId: string,
+  allocId: () => number,
+  allowDuplicate = false,
+): { tabs: Tab[]; tabId: number } | null {
+  const url = normalizeWebUrl(rawUrl);
+  if (!url) return null;
+  if (!allowDuplicate) {
+    const existing = tabs.find(
+      (tab) => tab.kind === "web" && tab.spaceId === spaceId && tab.url === url,
+    );
+    if (existing) return { tabs, tabId: existing.id };
+  }
+
+  const tabId = allocId();
+  return {
+    tabs: [
+      ...tabs,
+      {
+        id: tabId,
+        kind: "web",
+        spaceId,
+        title: webTabTitle(url),
+        url,
       },
     ],
     tabId,
@@ -461,6 +501,56 @@ export function planCloseOtherTabs(
   };
 }
 
+/** 按指定标签栏显示顺序关闭目标左侧全部标签，默认沿用空间范围。 */
+export function planCloseTabsToLeft(
+  tabs: Tab[],
+  anchorId: number,
+  activeId: number,
+  scopeIds?: number[],
+): CloseTabsPlan {
+  const anchor = tabs.find((t) => t.id === anchorId);
+  if (!anchor) return { closeIds: [], nextActiveId: activeId };
+  const sameSpace = scopeIds
+    ? scopeIds.flatMap((id) => tabs.filter((tab) => tab.id === id))
+    : tabs.filter((t) => t.spaceId === anchor.spaceId);
+  const idx = sameSpace.findIndex((t) => t.id === anchorId);
+  if (idx <= 0) return { closeIds: [], nextActiveId: activeId };
+  const closeIds = sameSpace.slice(0, idx).map((t) => t.id);
+  if (closeIds.length === 0) return { closeIds, nextActiveId: activeId };
+  return {
+    closeIds,
+    nextActiveId: closeIds.includes(activeId) ? anchorId : activeId,
+    ...(scopeIds ? { scopeIds } : {}),
+  };
+}
+
+/** 按指定标签栏显示顺序关闭范围内全部可关闭标签（保留仅剩的终端会话）。 */
+export function planCloseAllTabs(
+  tabs: Tab[],
+  anchorId: number,
+  activeId: number,
+  scopeIds?: number[],
+): CloseTabsPlan {
+  const anchor = tabs.find((t) => t.id === anchorId);
+  if (!anchor) return { closeIds: [], nextActiveId: activeId };
+  const sameSpace = scopeIds
+    ? scopeIds.flatMap((id) => tabs.filter((tab) => tab.id === id))
+    : tabs.filter((t) => t.spaceId === anchor.spaceId);
+  const closeIds = sameSpace.map((t) => t.id);
+  if (closeIds.length === 0) return { closeIds, nextActiveId: activeId };
+  const remaining = tabs.filter((t) => !closeIds.includes(t.id));
+  const nextActiveId = closeIds.includes(activeId)
+    ? (remaining.find((t) => t.spaceId === anchor.spaceId)?.id ??
+      remaining[0]?.id ??
+      -1)
+    : activeId;
+  return {
+    closeIds,
+    nextActiveId,
+    ...(scopeIds ? { scopeIds } : {}),
+  };
+}
+
 /** 按已确定的标签栏范围批量关闭；未指定范围时保留原空间边界。 */
 export function applyCloseTabsPlan(
   tabs: Tab[],
@@ -473,11 +563,9 @@ export function applyCloseTabsPlan(
   const requested = new Set(plan.closeIds);
   const closing = tabs.filter(
     (tab) =>
-      tab.id !== anchorId &&
       (plan.scopeIds
         ? plan.scopeIds.includes(tab.id)
-        : tab.spaceId === anchor.spaceId) &&
-      requested.has(tab.id),
+        : tab.spaceId === anchor.spaceId) && requested.has(tab.id),
   );
   if (closing.length === 0) return null;
 
@@ -486,7 +574,9 @@ export function applyCloseTabsPlan(
   const next = tabs.filter((tab) => !close.has(tab.id));
   const nextActiveId = next.some((tab) => tab.id === plan.nextActiveId)
     ? plan.nextActiveId
-    : anchorId;
+    : (next.find((tab) => tab.spaceId === anchor.spaceId)?.id ??
+      next[0]?.id ??
+      -1);
   const disposeLeafIds = closing
     .filter((tab) => tab.kind === "terminal")
     .flatMap((tab) => leafIds(tab.paneTree));
@@ -787,21 +877,42 @@ export function useTabs(
   );
 
   const openGitDiffTab = useCallback(
-    (input: { repoRoot: string; path: string; diff: string }) => {
+    (input: {
+      repoRoot: string;
+      path: string;
+      diff?: string;
+      staged?: boolean;
+      conflict?: boolean;
+      commitHash?: string;
+      activate?: boolean;
+    }) => {
+      const diffText = input.diff ?? "";
+      const shouldActivate = input.activate !== false;
       const title = input.path.split(/[\\/]/).pop() || input.path;
       const existing = tabsRef.current.find(
         (tab) =>
           tab.kind === "git-diff" &&
           tab.repoRoot === input.repoRoot &&
-          tab.path === input.path,
+          tab.path === input.path &&
+          !!tab.staged === !!input.staged &&
+          !!tab.conflict === !!input.conflict &&
+          tab.commitHash === input.commitHash,
       );
       if (existing?.kind === "git-diff") {
         const tabs = tabsRef.current.map((tab) =>
-          tab.id === existing.id ? { ...existing, diff: input.diff } : tab,
+          tab.id === existing.id
+            ? {
+                ...existing,
+                diff: diffText,
+                staged: input.staged,
+                conflict: input.conflict,
+                commitHash: input.commitHash,
+              }
+            : tab,
         );
         tabsRef.current = tabs;
         setTabs(tabs);
-        setActiveId(existing.id);
+        if (shouldActivate) setActiveId(existing.id);
         return existing.id;
       }
       const id = nextIdRef.current++;
@@ -812,12 +923,15 @@ export function useTabs(
         title,
         path: input.path,
         repoRoot: input.repoRoot,
-        diff: input.diff,
+        diff: diffText,
+        staged: input.staged,
+        conflict: input.conflict,
+        commitHash: input.commitHash,
       };
       const tabs = [...tabsRef.current, tab];
       tabsRef.current = tabs;
       setTabs(tabs);
-      setActiveId(id);
+      if (shouldActivate) setActiveId(id);
       return id;
     },
     [],
@@ -902,6 +1016,28 @@ export function useTabs(
     [],
   );
 
+  /** 打开内嵌网页标签（用于本地或远端任意 Web 页面）。 */
+  const openWebTab = useCallback(
+    (url: string, options: OpenFileTabOptions = {}): number | null => {
+      const curr = tabsRef.current;
+      const plan = planWebTabOpen(
+        curr,
+        url,
+        options.spaceId ?? activeSpaceIdRef.current,
+        () => nextIdRef.current++,
+        options.allowDuplicate ?? false,
+      );
+      if (!plan) return null;
+      if (plan.tabs !== curr) {
+        tabsRef.current = plan.tabs;
+        setTabs(plan.tabs);
+      }
+      if (options.activate ?? true) setActiveId(plan.tabId);
+      return plan.tabId;
+    },
+    [],
+  );
+
   const setOverrideLanguage = useCallback((id: number, lang: string | null) => {
     setTabs((curr) =>
       curr.map((t) => {
@@ -954,7 +1090,8 @@ export function useTabs(
         fallback === null &&
         target?.kind !== "editor" &&
         target?.kind !== "markdown" &&
-        target?.kind !== "html"
+        target?.kind !== "html" &&
+        target?.kind !== "web"
       )
         return curr;
       if (target?.kind === "terminal") {
@@ -1016,6 +1153,20 @@ export function useTabs(
             ...x,
             ...(patch.title !== undefined && { title: patch.title }),
             ...(patch.dirty !== undefined && { dirty: patch.dirty }),
+          };
+        }
+        if (x.kind === "web") {
+          const nextUrl =
+            patch.url !== undefined ? (normalizeWebUrl(patch.url) ?? x.url) : x.url;
+          return {
+            ...x,
+            url: nextUrl,
+            title:
+              patch.title !== undefined
+                ? patch.title
+                : patch.url !== undefined
+                  ? webTabTitle(nextUrl)
+                  : x.title,
           };
         }
         // editor tab: auto-promote from preview the moment the file becomes dirty.
@@ -1269,6 +1420,7 @@ export function useTabs(
     pinTab,
     newMarkdownTab,
     newHtmlTab,
+    openWebTab,
     setMarkdownView,
     setHtmlView,
     closeTab,

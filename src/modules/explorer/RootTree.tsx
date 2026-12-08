@@ -9,6 +9,7 @@ import {
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuShortcut,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import {
@@ -45,7 +46,15 @@ import { COMPACT_CONTENT, COMPACT_ITEM } from "./lib/menuItemClass";
 import { useExplorerDnd } from "./lib/useExplorerDnd";
 import { useExplorerFileDrop } from "./lib/useExplorerFileDrop";
 import { useFileTree } from "./lib/useFileTree";
+import { usePreferencesStore } from "@/modules/settings/preferences";
 import { useGlobalShortcuts } from "@/modules/shortcuts";
+import {
+  buildRepoBadgeIndex,
+  findSnapshotForPath,
+  useVcsStore,
+} from "@/modules/vcs/store";
+import { normalizeVcsPath } from "@/modules/vcs/types";
+import { toast } from "sonner";
 import type { ExplorerPathDropTarget } from "./lib/useExplorerDnd";
 
 export type RootTreeHandle = {
@@ -58,6 +67,8 @@ export type RootTreeHandle = {
   refreshPath: (path: string) => void;
   revealPath: (path: string) => void;
   expandedPaths: () => string[];
+  /** 若当前选中的唯一条目是目录则返回其路径，否则返回 null。 */
+  selectedDir: () => string | null;
 };
 
 export type RootTreeProps = {
@@ -77,6 +88,8 @@ export type RootTreeProps = {
   onCutPaths?: (paths: string[]) => void;
   /** Deletes selected paths through the shared explorer action. */
   onDeletePaths?: (paths: string[]) => void;
+  /** Opens the properties dialog for a file or folder. */
+  onShowProperties?: (path: string) => void;
   clipboardAvailable?: boolean;
   onPasteTo?: (directory: string) => void;
   onRevealInTerminal?: (path: string) => void;
@@ -90,10 +103,18 @@ export type RootTreeProps = {
   onSelectPath?: (path: string, multi: boolean) => void;
   /** Activates the root when the user interacts with its visible entries. */
   onActivateRoot?: () => void;
+  /** 隐藏单根内置搜索，交由 FileExplorer 顶部统一搜索栏托管。 */
+  onSearchInFolder?: (dirPath: string) => void;
   /** Hides the per-root toolbar when FileExplorer owns the workspace toolbar. */
   showToolbar?: boolean;
   /** Opens a file in the secondary editor group. */
   onOpenFileToSide?: (path: string) => void;
+  /** Opens a file's Git diff in the main tab area. */
+  onOpenGitDiff?: (input: {
+    repoRoot: string;
+    path: string;
+    staged?: boolean;
+  }) => void;
   pathDropTarget?: ExplorerPathDropTarget;
   /** Renders this root into the explorer's single continuous scroll flow. */
   sharedScroll?: boolean;
@@ -231,6 +252,9 @@ export const RootTree = memo(
       onActivateRoot,
       showToolbar = true,
       onOpenFileToSide,
+      onOpenGitDiff,
+      onSearchInFolder,
+      onShowProperties,
       pathDropTarget,
       sharedScroll = false,
     },
@@ -463,22 +487,30 @@ export const RootTree = memo(
         refreshPath: (path: string) => tree.refresh(path),
         revealPath: queueRevealPath,
         expandedPaths: () => [...tree.expanded],
+        selectedDir: () => {
+          if (selectedPaths.length !== 1) return null;
+          const path = selectedPaths[0];
+          return isDirAt(path) ? path : null;
+        },
       }),
       [
         entryPaths,
         scrollEntryIntoView,
         selectedPath,
+        selectedPaths,
         selectPath,
         rootPath,
         tree.beginCreate,
         tree.refresh,
         tree.expanded,
+        isDirAt,
         queueRevealPath,
       ],
     );
 
     useGlobalShortcuts({
       "explorer.search": () => {
+        if (onSearchInFolder) return;
         if (searchRef.current?.isFocused()) {
           setIsSearchOpen(false);
           return;
@@ -578,6 +610,12 @@ export const RootTree = memo(
           else onOpenFile(row.path);
           break;
         }
+        case "F2": {
+          if (currentIdx < 0 || selectedPaths.length > 1) return;
+          e.preventDefault();
+          tree.beginRename(entryPaths[currentIdx]);
+          break;
+        }
       }
     };
 
@@ -585,6 +623,13 @@ export const RootTree = memo(
       switch (row.kind) {
         case "entry":
         case "rename": {
+          const norm = normalizeVcsPath(row.path);
+          const vcsBadge = !row.isDir
+            ? (vcsBadges?.files.get(norm) ?? null)
+            : null;
+          const vcsDirTone = row.isDir
+            ? (vcsBadges?.dirs.get(norm) ?? null)
+            : null;
           return (
             <EntryRow
               path={row.path}
@@ -597,6 +642,8 @@ export const RootTree = memo(
               isSelected={selectedPaths.includes(row.path)}
               isRenaming={row.kind === "rename"}
               isDropTarget={dropTargetDir === row.path}
+              vcsBadge={gitTreeBadges ? vcsBadge : null}
+              vcsDirTone={gitTreeBadges ? vcsDirTone : null}
               onOpenFile={onOpenFile}
               onSelectPath={(path, multi) => {
                 selectPath(path, multi);
@@ -624,11 +671,24 @@ export const RootTree = memo(
       }
     };
 
+    const gitUiEnabled = usePreferencesStore((s) => s.gitUiEnabled);
+    const gitTreeBadges = usePreferencesStore((s) => s.gitTreeBadges);
+    const vcsSnapshot = useVcsStore((s) =>
+      gitUiEnabled ? findSnapshotForPath(s.snapshots, rootPath) : null,
+    );
+    const vcsBadges = useMemo(
+      () => (gitUiEnabled ? buildRepoBadgeIndex(vcsSnapshot) : null),
+      [gitUiEnabled, vcsSnapshot],
+    );
     const menuPaths = selectedPaths.length
       ? selectedPaths
       : menuTarget
         ? [menuTarget.path]
         : [];
+    const menuTargetIndicator =
+      menuTarget && !menuTarget.isDir && vcsBadges
+        ? (vcsBadges.files.get(normalizeVcsPath(menuTarget.path)) ?? null)
+        : null;
     const copyPathLabel = menuPaths.length > 1 ? "Copy Paths" : "Copy Path";
     const visibleRows = sharedScroll
       ? rows.map((row, index) => ({
@@ -696,23 +756,25 @@ export const RootTree = memo(
           </div>
         ) : null}
 
-        <ExplorerSearch
-          ref={searchRef}
-          rootPath={rootPath}
-          onOpenFile={onOpenFile}
-          onRevealDirectory={revealSearchDirectory}
-          open={isSearchOpen}
-          onRequestClose={() => setIsSearchOpen(false)}
-          onActiveChange={setIsSearchActive}
-          onRevealInTerminal={onRevealInTerminal}
-          onAddAsRoot={onAddAsRoot}
-          onCopyPaths={onCopyPaths}
-          onCutPaths={onCutPaths}
-          clipboardAvailable={clipboardAvailable}
-          onPasteTo={onPasteTo}
-          selectedPaths={selectedPaths}
-          onSelectPath={selectPath}
-        />
+        {!onSearchInFolder ? (
+          <ExplorerSearch
+            ref={searchRef}
+            rootPath={rootPath}
+            onOpenFile={onOpenFile}
+            onRevealDirectory={revealSearchDirectory}
+            open={isSearchOpen}
+            onRequestClose={() => setIsSearchOpen(false)}
+            onActiveChange={setIsSearchActive}
+            onRevealInTerminal={onRevealInTerminal}
+            onAddAsRoot={onAddAsRoot}
+            onCopyPaths={onCopyPaths}
+            onCutPaths={onCutPaths}
+            clipboardAvailable={clipboardAvailable}
+            onPasteTo={onPasteTo}
+            selectedPaths={selectedPaths}
+            onSelectPath={selectPath}
+          />
+        ) : null}
 
         {!isSearchActive ? (
           <ContextMenu
@@ -867,6 +929,71 @@ export const RootTree = memo(
                       {t("Open in Side")}
                     </ContextMenuItem>
                   )}
+                  {vcsSnapshot && menuTargetIndicator?.entry && (
+                    <>
+                      <ContextMenuSeparator className="my-0.5" />
+                      {onOpenGitDiff && (
+                        <ContextMenuItem
+                          className={COMPACT_ITEM}
+                          onSelect={() =>
+                            onOpenGitDiff({
+                              repoRoot: vcsSnapshot.worktreeRoot,
+                              path: menuTargetIndicator.entry!.path,
+                              staged:
+                                menuTargetIndicator.entry!.staged &&
+                                !menuTargetIndicator.entry!.unstaged,
+                            })
+                          }
+                        >
+                          查看 Git Diff
+                        </ContextMenuItem>
+                      )}
+                      {(!menuTargetIndicator.entry.staged ||
+                        menuTargetIndicator.entry.unstaged ||
+                        menuTargetIndicator.entry.untracked) && (
+                        <ContextMenuItem
+                          className={COMPACT_ITEM}
+                          onSelect={() =>
+                            void useVcsStore
+                              .getState()
+                              .stage(
+                                vcsSnapshot.worktreeRoot,
+                                [menuTargetIndicator.entry!.path],
+                                true,
+                              )
+                              .catch((e) => toast.error(String(e)))
+                          }
+                        >
+                          暂存 Git 更改
+                        </ContextMenuItem>
+                      )}
+                      {menuTargetIndicator.entry.staged && (
+                        <ContextMenuItem
+                          className={COMPACT_ITEM}
+                          onSelect={() =>
+                            void useVcsStore
+                              .getState()
+                              .stage(
+                                vcsSnapshot.worktreeRoot,
+                                [menuTargetIndicator.entry!.path],
+                                false,
+                              )
+                              .catch((e) => toast.error(String(e)))
+                          }
+                        >
+                          取消暂存
+                        </ContextMenuItem>
+                      )}
+                    </>
+                  )}
+                  {onSearchInFolder && menuTarget.isDir && (
+                    <ContextMenuItem
+                      className={COMPACT_ITEM}
+                      onSelect={() => onSearchInFolder(menuTarget.path)}
+                    >
+                      在此文件夹中搜索
+                    </ContextMenuItem>
+                  )}
                   {onRevealInTerminal && (
                     <ContextMenuItem
                       className={COMPACT_ITEM}
@@ -903,37 +1030,6 @@ export const RootTree = memo(
                       {t("Add folder to workspace")}
                     </ContextMenuItem>
                   )}
-                  {onCopyPaths && (
-                    <ContextMenuItem
-                      className={COMPACT_ITEM}
-                      onSelect={() => onCopyPaths(menuPaths)}
-                    >
-                      {t("Copy")}
-                    </ContextMenuItem>
-                  )}
-                  {onCutPaths && (
-                    <ContextMenuItem
-                      className={COMPACT_ITEM}
-                      onSelect={() => onCutPaths(menuPaths)}
-                    >
-                      {t("Cut")}
-                    </ContextMenuItem>
-                  )}
-                  {clipboardAvailable && onPasteTo && menuTarget.isDir ? (
-                    <ContextMenuItem
-                      className={COMPACT_ITEM}
-                      onSelect={() => onPasteTo(menuTarget.path)}
-                    >
-                      {t("Paste")}
-                    </ContextMenuItem>
-                  ) : null}
-                  <ContextMenuItem
-                    className={COMPACT_ITEM}
-                    disabled={menuPaths.length > 1}
-                    onSelect={() => tree.beginRename(menuTarget.path)}
-                  >
-                    {t("Rename")}
-                  </ContextMenuItem>
                   <ContextMenuItem
                     className={COMPACT_ITEM}
                     onSelect={() => void revealInFinder(menuTarget.path)}
@@ -967,6 +1063,47 @@ export const RootTree = memo(
                   >
                     {t("New folder")}
                   </ContextMenuItem>
+                  {onCopyPaths && (
+                    <ContextMenuItem
+                      className={COMPACT_ITEM}
+                      onSelect={() => onCopyPaths(menuPaths)}
+                    >
+                      <span>{t("Copy")}</span>
+                      <ContextMenuShortcut>Ctrl+C</ContextMenuShortcut>
+                    </ContextMenuItem>
+                  )}
+                  {onCutPaths && (
+                    <ContextMenuItem
+                      className={COMPACT_ITEM}
+                      onSelect={() => onCutPaths(menuPaths)}
+                    >
+                      <span>{t("Cut")}</span>
+                      <ContextMenuShortcut>Ctrl+X</ContextMenuShortcut>
+                    </ContextMenuItem>
+                  )}
+                  {clipboardAvailable && onPasteTo ? (
+                    <ContextMenuItem
+                      className={COMPACT_ITEM}
+                      onSelect={() =>
+                        onPasteTo(
+                          menuTarget.isDir
+                            ? menuTarget.path
+                            : parentOf(menuTarget.path, rootPath),
+                        )
+                      }
+                    >
+                      <span>{t("Paste")}</span>
+                      <ContextMenuShortcut>Ctrl+V</ContextMenuShortcut>
+                    </ContextMenuItem>
+                  ) : null}
+                  <ContextMenuItem
+                    className={COMPACT_ITEM}
+                    disabled={menuPaths.length > 1}
+                    onSelect={() => tree.beginRename(menuTarget.path)}
+                  >
+                    <span>{t("Rename")}</span>
+                    <ContextMenuShortcut>双击 / F2</ContextMenuShortcut>
+                  </ContextMenuItem>
                   <ContextMenuSeparator className="my-0.5" />
                   <ContextMenuItem
                     className={COMPACT_ITEM}
@@ -986,6 +1123,15 @@ export const RootTree = memo(
                   >
                     {t("Copy Relative Path")}
                   </ContextMenuItem>
+                  {onShowProperties ? (
+                    <ContextMenuItem
+                      className={COMPACT_ITEM}
+                      disabled={menuPaths.length > 1}
+                      onSelect={() => onShowProperties(menuTarget.path)}
+                    >
+                      属性
+                    </ContextMenuItem>
+                  ) : null}
                   <ContextMenuSeparator className="my-0.5" />
                   <ContextMenuItem
                     className={COMPACT_ITEM}
@@ -1012,7 +1158,8 @@ export const RootTree = memo(
                       className={COMPACT_ITEM}
                       onSelect={() => onPasteTo(rootPath)}
                     >
-                      {t("Paste")}
+                      <span>{t("Paste")}</span>
+                      <ContextMenuShortcut>Ctrl+V</ContextMenuShortcut>
                     </ContextMenuItem>
                   ) : null}
                   {onRequestAddRoot && (

@@ -1,11 +1,13 @@
-import { useAgentProjectRequest } from "@/modules/plugins/agentProjectRequest";
-import { Button } from "@/components/ui/button";
+import { useAgentProjectRequest } from "@/modules/agent/agentProjectRequest";
 import {
   ResizableHandle,
   ResizablePanel,
   ResizablePanelGroup,
 } from "@/components/ui/resizable";
 import type { Layout, LayoutChangedMeta } from "react-resizable-panels";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { ArrowLeftRightIcon } from "@hugeicons/core-free-icons";
+import { GlobalTitleTooltip } from "@/components/GlobalTitleTooltip";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
@@ -28,8 +30,12 @@ import {
   useApplyEditorFontSize,
   useEditorFileSync,
 } from "@/modules/editor";
+import { PanelErrorBoundary } from "@/components/PanelErrorBoundary";
 import { FileExplorer, type FileExplorerHandle } from "@/modules/explorer";
-import { GitPanel } from "@/modules/git/GitPanel";
+import { VcsModal } from "@/modules/vcs/VcsModal";
+import { useForgeStore } from "@/modules/forge/store";
+import { agentClient } from "@/modules/agent/client";
+import { useAgentStore } from "@/modules/agent/store";
 import { NotepadPopover } from "@/modules/notepad/NotepadPopover";
 import {
   Header,
@@ -39,28 +45,32 @@ import {
 import { openSettingsWindow } from "@/modules/settings/openSettingsWindow";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import {
-  TASKBAR_UNREAD_PLUGIN_ID,
+  NOTEPAD_PLUGIN_ID,
   ToolPanel,
   usePluginStore,
 } from "@/modules/plugins";
-import { useTaskbarUnreadBadge } from "@/modules/plugins/taskbar-unread/useTaskbarUnreadBadge";
+import { useAgentReminderPreferences } from "@/modules/agent/reminders/preferences";
+import { useTaskbarUnreadBadge } from "@/modules/agent/reminders/useTaskbarUnreadBadge";
+import {
+  setAgentPanelVisible,
+  subscribeDesktopWindowFocus,
+} from "@/modules/agent/reminders/visibility";
 import {
   composeExplorerPathDropTargets,
-  createPiComposerPathDropTarget,
-} from "@/modules/plugins/pi-agent/piComposerDrop";
-import { usePiComposerDropStore } from "@/modules/plugins/pi-agent/piComposerDropStore";
-import { createCodexComposerPathDropTarget } from "@/modules/plugins/codex-agent/codexComposerDrop";
-import { useCodexComposerDropStore } from "@/modules/plugins/codex-agent/codexComposerDropStore";
+  createAgentComposerPathDropTarget,
+} from "@/modules/agent/drop";
+import {
+  isTauriWebRuntime,
+  pruneChildWebviews,
+  rememberRecentWebUrl,
+} from "@/modules/web";
+import { invoke } from "@tauri-apps/api/core";
 import {
   type ShortcutHandlers,
   type ShortcutId,
   useGlobalShortcuts,
 } from "@/modules/shortcuts";
-import {
-  SIDEBAR_DEFAULT_WIDTH,
-  SIDEBAR_MIN_WIDTH,
-  useSidebarPanel,
-} from "@/modules/sidebar";
+import { SIDEBAR_MIN_WIDTH, useSidebarPanel } from "@/modules/sidebar";
 import {
   useSpacePersistence,
   useSpaces,
@@ -84,6 +94,8 @@ import {
   leafIds,
   TerminalPanel,
   type TerminalPaneHandle,
+  TERMINAL_MIN_WIDTH,
+  useTerminalPanelLayout,
   useTerminalFileDrop,
   writeToSession,
 } from "@/modules/terminal";
@@ -104,18 +116,21 @@ import {
 } from "react";
 import { CloseDialogs } from "./components/CloseDialogs";
 import { WorkspaceSurface } from "./components/WorkspaceSurface";
-import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { showMainWindow } from "./lib/hideToTray";
 import { useAppCloseGuard } from "./hooks/useAppCloseGuard";
 import { onAction } from "@tauri-apps/plugin-notification";
 import { useDockTabReorder } from "./hooks/useDockTabReorder";
-import { useFilePanelLayout } from "./hooks/useFilePanelLayout";
 import { useTabCloseGuards } from "./hooks/useTabCloseGuards";
 import { useWorkspaceSwitcher } from "./hooks/useWorkspaceSwitcher";
 import { normalizeDockOrder, type DockTab } from "./lib/dockTabs";
 import { uiState } from "@/lib/uiState";
-import { completeWelcome, shouldShowWelcome } from "./lib/firstWorkspaceLayout";
-import { codevInstallStamp } from "@/modules/plugins/pi-agent/native";
+import {
+  completeWelcome,
+  firstLayoutSizes,
+  needsFirstLayout,
+  shouldShowWelcome,
+} from "./lib/firstWorkspaceLayout";
+const codevInstallStamp = () => invoke<string | null>("codev_install_stamp");
 
 /** 判断文件标签是否对应同一个规范化路径。 */
 function tabPathMatches(tab: Tab, path: string): boolean {
@@ -125,28 +140,43 @@ function tabPathMatches(tab: Tab, path: string): boolean {
 }
 
 export default function App() {
-  const taskbarUnreadEnabled = usePluginStore(
-    (state) => state.enabled[TASKBAR_UNREAD_PLUGIN_ID],
+  const agentPluginEnabled = usePluginStore(
+    (state) => state.enabled["agent-host"],
   );
-  useTaskbarUnreadBadge(taskbarUnreadEnabled);
+  const reminderPrefs = useAgentReminderPreferences();
+  useTaskbarUnreadBadge(agentPluginEnabled && reminderPrefs.badge);
+  useEffect(() => subscribeDesktopWindowFocus(), []);
   const [installStamp, setInstallStamp] = useState<string | null>(null);
-  const [sidebarMode, setSidebarMode] = useState<
-    "agent" | "files" | "workspace" | "git"
-  >("agent");
-  const [rightDockView, setRightDockView] = useState<"terminal" | "tools">(
-    "tools",
+  const [vcsModalOpen, setVcsModalOpen] = useState(false);
+  const [vcsModalRoot, setVcsModalRoot] = useState<string | null>(null);
+  const notepadEnabled = usePluginStore(
+    (state) => state.enabled[NOTEPAD_PLUGIN_ID],
   );
-  const [toolView, setToolView] = useState<
-    "json" | "diff" | "pi" | "codex" | "browser"
-  >("pi");
-  const [piSidebarTarget, setPiSidebarTarget] = useState<HTMLDivElement | null>(
-    null,
+  const gitUiEnabled = usePreferencesStore((state) => state.gitUiEnabled);
+  const gitInboxEnabled = usePreferencesStore((state) => state.gitInboxEnabled);
+  useEffect(() => {
+    void useAgentStore
+      .getState()
+      .initDesktop()
+      .catch(() => undefined);
+  }, []);
+  const prefsHydrated = usePreferencesStore((state) => state.hydrated);
+  const agentConnected = useAgentStore(
+    (state) => state.connection === "connected",
   );
-  const [filePanelClosed, setFilePanelClosed] = useState(false);
-  const lastSpaceIdRef = useRef<string | null>(null);
-  const gitEnabled = usePreferencesStore((state) => state.gitEnabled);
-  const notepadEnabled = usePreferencesStore((state) => state.notepadEnabled);
+  useEffect(() => {
+    if (!prefsHydrated || !agentConnected) return;
+    void agentClient
+      .request("host.policy.set", { gitUiEnabled })
+      .catch(() => undefined);
+  }, [prefsHydrated, agentConnected, gitUiEnabled]);
   const [showWelcome, setShowWelcome] = useState(() => shouldShowWelcome(null));
+  const [needsInitialLayout] = useState(() => needsFirstLayout());
+  const [initialFirstSizes] = useState(() =>
+    firstLayoutSizes(typeof window === "undefined" ? 1200 : window.innerWidth),
+  );
+  const firstLayoutPending = useRef(needsInitialLayout);
+  const seededFirstLayout = useRef(false);
   const {
     tabs,
     activeId,
@@ -159,11 +189,12 @@ export default function App() {
     setActiveSpaceForNewTabs,
     newTab,
     openFileTab,
-    openGitDiffTab,
+    openGitDiffTab: createGitDiffTab,
     openGitHistoryTab,
     pinTab,
     newMarkdownTab,
     newHtmlTab,
+    openWebTab,
     setMarkdownView,
     setHtmlView,
     setOverrideLanguage,
@@ -180,14 +211,18 @@ export default function App() {
     closeActivePane,
     closePaneByLeaf,
     resetWorkspace,
-  } = useTabs(getLaunchDir() ? { cwd: getLaunchDir() } : undefined, {
-    deferActiveTerminal: rightDockView !== "terminal",
-  });
+  } = useTabs(getLaunchDir() ? { cwd: getLaunchDir() } : undefined);
 
   // Mirror `tabs` into a ref so callbacks scheduled with `setTimeout`
   // (e.g. cdInNewTab) read the latest pane state instead of a stale closure.
   const tabsRef = useRef(tabs);
   const activeIdRef = useRef(activeId);
+
+  const activeTerminalTab = useMemo(() => {
+    const t = tabs.find((x) => x.id === activeId);
+    return t && t.kind === "terminal" ? t : null;
+  }, [tabs, activeId]);
+  const activeLeafId = activeTerminalTab?.activeLeafId ?? null;
 
   const searchAddons = useRef<Map<number, SearchAddon>>(new Map());
   const [activeSearchAddon, setActiveSearchAddon] =
@@ -207,49 +242,44 @@ export default function App() {
   const [secondaryEditorActiveId, setSecondaryEditorActiveId] = useState<
     number | null
   >(null);
-  const [terminalVisited, setTerminalVisited] = useState(false);
   const { zoomIn, zoomOut, zoomReset } = useZoom();
   useApplyEditorFontSize();
   const terminalPathDropTarget = useTerminalFileDrop();
-  const piComposerPathDropTarget = useMemo(
-    () =>
-      createPiComposerPathDropTarget({
-        active: () => usePiComposerDropStore.getState().active,
-        onDrop: (items, key) =>
-          usePiComposerDropStore.getState().drop?.(items, key),
-        onHover: (hover, key) =>
-          usePiComposerDropStore.getState().setHover(hover, key),
-      }),
+  const agentComposerPathDropTarget = useMemo(
+    createAgentComposerPathDropTarget,
     [],
   );
   const explorerPathDropTarget = useMemo(
     () =>
       composeExplorerPathDropTargets(
-        piComposerPathDropTarget,
-        createCodexComposerPathDropTarget({
-          active: () => useCodexComposerDropStore.getState().active,
-          onDrop: (items, key) =>
-            useCodexComposerDropStore.getState().drop?.(items, key),
-          onHover: (hover, key) =>
-            useCodexComposerDropStore.getState().setHover(hover, key),
-        }),
+        agentComposerPathDropTarget,
         terminalPathDropTarget,
       ),
-    [piComposerPathDropTarget, terminalPathDropTarget],
+    [agentComposerPathDropTarget, terminalPathDropTarget],
   );
   const explorerRef = useRef<FileExplorerHandle>(null);
   const markdownDefaultView = usePreferencesStore(
     (state) => state.markdownDefaultView,
   );
-  const pluginStateHydrated = usePluginStore((state) => state.hydrated);
+  const pluginEnabled = usePluginStore(
+    (state) =>
+      state.enabled["json-formatter"] ||
+      state.enabled["text-diff"] ||
+      state.enabled["agent-host"] ||
+      gitInboxEnabled,
+  );
   const jsonFormatterEnabled = usePluginStore(
     (state) => state.enabled["json-formatter"],
   );
   const textDiffEnabled = usePluginStore((state) => state.enabled["text-diff"]);
-  const piAgentEnabled = usePluginStore((state) => state.enabled["pi-agent"]);
-  const codexEnabled = usePluginStore((state) => state.enabled["codex-agent"]);
-  const browserEnabled = usePluginStore((state) => state.enabled["browser"]);
+  const agentEnabled = usePluginStore((state) => state.enabled["agent-host"]);
   const initPlugins = usePluginStore((state) => state.init);
+  const [rightDockView, setRightDockView] = useState<"terminal" | "tools">(
+    "terminal",
+  );
+  const [toolView, setToolView] = useState<
+    "json" | "diff" | "agent" | "git-inbox"
+  >("agent");
   const [dockOrder, setDockOrder] = useState<DockTab[]>(() => {
     try {
       return normalizeDockOrder(
@@ -262,35 +292,30 @@ export default function App() {
   useEffect(() => {
     uiState.setItem("codev.dock.order", JSON.stringify(dockOrder));
   }, [dockOrder]);
+  const [dockSide, setDockSide] = useState<"left" | "right">(() =>
+    uiState.getItem("codev.dock.side") === "left" ? "left" : "right",
+  );
+  useEffect(() => {
+    uiState.setItem("codev.dock.side", dockSide);
+  }, [dockSide]);
 
+  const totalForgeUnread = useForgeStore((state) => state.totalForgeUnread);
+  const agentUnreadCount = useAgentStore((state) => state.unread.length);
   const availableDockTabs = useMemo<DockTab[]>(
     () => [
       "terminal",
       ...(jsonFormatterEnabled ? ["json" as const] : []),
       ...(textDiffEnabled ? ["diff" as const] : []),
-      ...(piAgentEnabled ? ["pi" as const] : []),
-      ...(codexEnabled ? ["codex" as const] : []),
-      ...(browserEnabled ? ["browser" as const] : []),
+      ...(agentEnabled ? ["agent" as const] : []),
+      ...(gitInboxEnabled ? ["git-inbox" as const] : []),
     ],
-    [
-      jsonFormatterEnabled,
-      piAgentEnabled,
-      textDiffEnabled,
-      codexEnabled,
-      browserEnabled,
-    ],
+    [jsonFormatterEnabled, agentEnabled, textDiffEnabled, gitInboxEnabled],
   );
   const dockTabs = useMemo(
     () => dockOrder.filter((tab) => availableDockTabs.includes(tab)),
     [availableDockTabs, dockOrder],
   );
-  // The main surface exposes only the two primary work modes; auxiliary tools
-  // keep their existing entry points and state.
-  const primaryDockTabs = useMemo(
-    () => dockTabs.filter((tab) => tab === "terminal" || tab === "pi"),
-    [dockTabs],
-  );
-  const dockReorder = useDockTabReorder(primaryDockTabs, setDockOrder);
+  const dockReorder = useDockTabReorder(dockTabs, setDockOrder);
 
   /** 处理右侧 dock 标签选择，插件标签共享同一内容面板。 */
   const selectDockTab = useCallback((tab: DockTab) => {
@@ -303,18 +328,16 @@ export default function App() {
 
   const agentProjectRequest = useAgentProjectRequest((state) => state.request);
   useEffect(() => {
-    if (!agentProjectRequest) return;
-    selectDockTab(agentProjectRequest.target);
-    if (agentProjectRequest.target === "pi") setSidebarMode("agent");
+    if (agentProjectRequest) selectDockTab(agentProjectRequest.target);
   }, [agentProjectRequest, selectDockTab]);
-
-  useEffect(() => {
-    if (rightDockView === "terminal") setTerminalVisited(true);
-  }, [rightDockView]);
 
   useEffect(() => {
     void initPlugins();
   }, [initPlugins]);
+
+  useEffect(() => {
+    if (!pluginEnabled) setRightDockView("terminal");
+  }, [pluginEnabled]);
 
   useEffect(() => {
     if (toolView === "json" && !jsonFormatterEnabled && textDiffEnabled) {
@@ -323,29 +346,18 @@ export default function App() {
     if (toolView === "diff" && !textDiffEnabled && jsonFormatterEnabled) {
       setToolView("json");
     }
-    if (
-      rightDockView === "tools" &&
-      toolView === "pi" &&
-      !piAgentEnabled &&
-      pluginStateHydrated
-    ) {
+    if (toolView === "agent" && !agentEnabled) {
       setRightDockView("terminal");
     }
-    if (toolView === "codex" && !codexEnabled) {
-      setRightDockView("terminal");
-    }
-    if (toolView === "browser" && !browserEnabled) {
+    if (toolView === "git-inbox" && !gitInboxEnabled) {
       setRightDockView("terminal");
     }
   }, [
     jsonFormatterEnabled,
-    piAgentEnabled,
+    agentEnabled,
     textDiffEnabled,
+    gitInboxEnabled,
     toolView,
-    codexEnabled,
-    browserEnabled,
-    pluginStateHydrated,
-    rightDockView,
   ]);
 
   // Drives session disposal off the pane tree, not React lifecycles —
@@ -403,13 +415,6 @@ export default function App() {
   const prevSpaceRef = useRef(activeSpaceId);
   useEffect(() => {
     if (!spacesHydrated || !activeSpaceId) return;
-    if (lastSpaceIdRef.current !== activeSpaceId) {
-      lastSpaceIdRef.current = activeSpaceId;
-      setRightDockView("tools");
-      setToolView("pi");
-      setSidebarMode("agent");
-      setFilePanelClosed(false);
-    }
     setActiveSpaceForNewTabs(activeSpaceId);
     const prev = prevSpaceRef.current;
     prevSpaceRef.current = activeSpaceId;
@@ -433,11 +438,7 @@ export default function App() {
     adoptWorkspaceEnv,
   ]);
 
-  const workspaceTabs = useMemo(
-    () =>
-      tabs.filter((tab) => tab.spaceId === (activeSpaceId ?? DEFAULT_SPACE_ID)),
-    [tabs, activeSpaceId],
-  );
+  const workspaceTabs = tabs;
   const panelGroupElementRef = useRef<HTMLDivElement | null>(null);
   const hasMeasurablePanelLayout = useCallback(() => {
     const element = panelGroupElementRef.current;
@@ -458,16 +459,6 @@ export default function App() {
     persistSidebarWidth,
     toggleExplorerFocus,
   } = useSidebarPanel(explorerRef);
-  const showFiles = useCallback(() => {
-    setSidebarMode("files");
-    const panel = sidebarRef.current;
-    if (panel && panel.getSize().asPercentage <= 0)
-      panel.resize(`${sidebarWidthRef.current}px`);
-  }, [sidebarRef, sidebarWidthRef]);
-  const focusFiles = useCallback(() => {
-    showFiles();
-    requestAnimationFrame(() => toggleExplorerFocus());
-  }, [showFiles, toggleExplorerFocus]);
 
   const [newEditorOpen, setNewEditorOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -483,7 +474,8 @@ export default function App() {
   );
 
   const activeTab = tabs.find((t) => t.id === activeId);
-  // 文件始终显示在右侧阅览器；中央主区域只显示终端或选中的工具。
+  // Terminal tabs live in the right-side dock panel; file tabs are assigned to
+  // one of the two fixed editor groups in the central workspace.
   const fileTabs = useMemo(
     () => workspaceTabs.filter((t) => t.kind !== "terminal"),
     [workspaceTabs],
@@ -504,13 +496,6 @@ export default function App() {
       : (lastTerminalTabIdRef.current ??
         terminalTabs[terminalTabs.length - 1]?.id ??
         -1);
-  const activeTerminalTab = terminalTabs.find(
-    (tab) => tab.id === terminalActiveId,
-  );
-  const activeLeafId =
-    activeTerminalTab?.kind === "terminal"
-      ? activeTerminalTab.activeLeafId
-      : null;
 
   const secondaryEditorIdSet = useMemo(
     () => new Set(secondaryEditorIds),
@@ -535,6 +520,17 @@ export default function App() {
     ? (secondaryEditorActiveId ?? -1)
     : (secondaryEditorTabs[secondaryEditorTabs.length - 1]?.id ?? -1);
 
+  // 仅当原生嵌入网页视口处于可见状态时，把记事本入口收靠到顶栏文件树图标旁，避免与网页视图冲突。
+  const [headerNotepadHost, setHeaderNotepadHost] =
+    useState<HTMLDivElement | null>(null);
+  const [zenMode, setZenMode] = useState(false);
+  const hasActiveWebTab =
+    !zenMode &&
+    isTauriWebRuntime() &&
+    [primaryActiveId, secondaryActiveId].some((id) =>
+      fileTabs.some((tab) => tab.id === id && tab.kind === "web" && !tab.cold),
+    );
+
   useEffect(() => {
     const live = new Set(fileTabs.map((tab) => tab.id));
     setSecondaryEditorIds((ids) => {
@@ -545,7 +541,6 @@ export default function App() {
 
   const selectPrimaryEditor = useCallback(
     (id: number) => {
-      setFilePanelClosed(false);
       setPrimaryEditorActiveId(id);
       setActiveId(id);
     },
@@ -554,7 +549,6 @@ export default function App() {
 
   const selectSecondaryEditor = useCallback(
     (id: number) => {
-      setFilePanelClosed(false);
       setSecondaryEditorActiveId(id);
       setActiveId(id);
     },
@@ -569,18 +563,22 @@ export default function App() {
     [secondaryEditorIdSet, selectPrimaryEditor, selectSecondaryEditor],
   );
 
+  const openGitDiffTab = useCallback((input: Parameters<typeof createGitDiffTab>[0]) => {
+    const id = createGitDiffTab(input);
+    if (input.activate !== false) focusEditor(id);
+    return id;
+  }, [createGitDiffTab, focusEditor]);
+
   const moveEditorToGroup = useCallback(
     (id: number, group: "primary" | "secondary") => {
       if (group === "secondary") {
         setSecondaryEditorIds((ids) => (ids.includes(id) ? ids : [...ids, id]));
         setSecondaryEditorActiveId(id);
-        setFilePanelClosed(false);
         setActiveId(id);
         return;
       }
       setSecondaryEditorIds((ids) => ids.filter((item) => item !== id));
       setPrimaryEditorActiveId(id);
-      setFilePanelClosed(false);
       setActiveId(id);
     },
     [setActiveId],
@@ -620,32 +618,49 @@ export default function App() {
     [reorderTabByGroup, terminalTabs],
   );
 
-  const mainViewMounted = booted && pluginStateHydrated;
-  const showMainTerminal = rightDockView === "terminal";
-  const filePanelOpen = fileTabs.length > 0 && !filePanelClosed;
-  const filePanelAvailableWidth =
-    typeof window === "undefined"
-      ? 1200
-      : Math.max(0, window.innerWidth - SIDEBAR_DEFAULT_WIDTH);
   const {
-    panelRef: filePanelRef,
-    groupElementRef: filePanelGroupElementRef,
-    defaultPanelWidthRef: filePanelDefaultSize,
-    persistPanelWidth: persistFilePanelWidth,
-    openPanel: openFilePanel,
-  } = useFilePanelLayout(filePanelAvailableWidth);
-  useLayoutEffect(() => {
-    if (!filePanelOpen) return;
-    openFilePanel();
-  }, [filePanelOpen, openFilePanel]);
+    terminalPanelRef,
+    terminalWidthRef,
+    initialTerminalCollapsed,
+    terminalPanelCollapsed,
+    persistTerminalCollapsed,
+    persistTerminalWidth,
+    expandTerminalPanel,
+  } = useTerminalPanelLayout();
   useEffect(() => {
-    const openWorkbench = () => {
-      selectDockTab("browser");
-    };
-    window.addEventListener("codev:open-workbench", openWorkbench);
-    return () =>
-      window.removeEventListener("codev:open-workbench", openWorkbench);
-  }, [selectDockTab]);
+    if (agentProjectRequest) expandTerminalPanel();
+  }, [agentProjectRequest, expandTerminalPanel]);
+  useEffect(() => {
+    setAgentPanelVisible(
+      agentEnabled &&
+        !terminalPanelCollapsed &&
+        rightDockView === "tools" &&
+        toolView === "agent",
+    );
+  }, [agentEnabled, terminalPanelCollapsed, rightDockView, toolView]);
+
+  if (needsInitialLayout && !seededFirstLayout.current) {
+    seededFirstLayout.current = true;
+    sidebarWidthRef.current = initialFirstSizes.sidebar;
+    terminalWidthRef.current = initialFirstSizes.terminal;
+  }
+  const previousTerminalCountRef = useRef(0);
+  useEffect(() => {
+    const panel = terminalPanelRef.current;
+    if (!panel) return;
+    if (terminalTabs.length === 0) {
+      if (!firstLayoutPending.current) panel.collapse();
+      previousTerminalCountRef.current = 0;
+      return;
+    }
+    if (
+      previousTerminalCountRef.current === 0 ||
+      terminalTabs.length > previousTerminalCountRef.current
+    ) {
+      expandTerminalPanel();
+    }
+    previousTerminalCountRef.current = terminalTabs.length;
+  }, [expandTerminalPanel, terminalTabs.length]);
 
   useEffect(() => {
     void codevInstallStamp()
@@ -657,8 +672,7 @@ export default function App() {
         setShowWelcome(shouldShowWelcome(null));
       });
   }, []);
-  const isTerminalTab =
-    activeTab?.kind === "terminal" || rightDockView === "terminal";
+  const isTerminalTab = activeTab?.kind === "terminal";
   const isSearchableDocumentTab =
     activeTab?.kind === "editor" ||
     activeTab?.kind === "markdown" ||
@@ -739,7 +753,9 @@ export default function App() {
     pendingCloseMany,
     closeManyConfirming,
     handleClose,
+    handleCloseTabsToLeftInGroup,
     handleCloseTabsToRightInGroup,
+    handleCloseAllTabsInGroup,
     confirmTerminalClose,
     cancelTerminalClose,
     confirmDeleteClose,
@@ -789,6 +805,16 @@ export default function App() {
       if (!live.has(k)) searchAddons.current.delete(k);
   }, [tabs]);
 
+  const liveWebIdsKey = tabs
+    .filter((t) => t.kind === "web" && !t.cold)
+    .map((t) => t.id)
+    .sort((a, b) => a - b)
+    .join(",");
+  useEffect(() => {
+    const liveIds = liveWebIdsKey ? liveWebIdsKey.split(",").map(Number) : [];
+    void pruneChildWebviews(liveIds).catch(() => {});
+  }, [liveWebIdsKey]);
+
   // Most-recently-used tab ids, most recent first, pruned to live tabs. Drives
   // the Ctrl+Tab quick switcher so it cycles by recency, not strip order.
   const mruRef = useRef<number[]>([activeId]);
@@ -814,40 +840,18 @@ export default function App() {
   const { state: switcherState, step: stepSwitcher } = useTabSwitcher({
     getOrder: getSwitcherOrder,
     onCommit: (id) => {
-      const tab = tabsRef.current.find((item) => item.id === id);
-      if (!tab) return;
-      if (tab.kind === "terminal") {
-        setRightDockView("terminal");
-        setActiveId(id);
-      } else focusEditor(id);
+      if (tabsRef.current.some((t) => t.id === id)) setActiveId(id);
     },
   });
 
   const openNewTab = useCallback(() => {
-    setTerminalVisited(true);
-    selectDockTab("terminal");
     return newTab(inheritedCwdForNewTab());
-  }, [newTab, inheritedCwdForNewTab, selectDockTab]);
-
-  const selectTabByIndex = useCallback(
-    (index: number) => {
-      const spaceId = activeSpaceId ?? DEFAULT_SPACE_ID;
-      const tab = tabsRef.current.filter((item) => item.spaceId === spaceId)[
-        index
-      ];
-      if (!tab) return;
-      if (tab.kind === "terminal") {
-        setRightDockView("terminal");
-        selectByIndex(index, spaceId);
-      } else focusEditor(tab.id);
-    },
-    [activeSpaceId, focusEditor, selectByIndex],
-  );
+  }, [newTab, inheritedCwdForNewTab]);
 
   const cdInNewTab = useCallback(
     (path: string) => {
-      setTerminalVisited(true);
       selectDockTab("terminal");
+      expandTerminalPanel();
       const tabId = newTab(path);
       setTimeout(() => {
         const tab = tabsRef.current.find((x) => x.id === tabId);
@@ -858,7 +862,7 @@ export default function App() {
         t.focus();
       }, 80);
     },
-    [newTab, selectDockTab],
+    [expandTerminalPanel, newTab, selectDockTab],
   );
 
   const handleOpenFile = useCallback(
@@ -884,6 +888,30 @@ export default function App() {
     ],
   );
 
+  const handleOpenWebUrl = useCallback(
+    (url: string) => {
+      const id = openWebTab(url);
+      if (id === null) return;
+      rememberRecentWebUrl(url);
+      if (secondaryEditorIdSet.has(id)) selectSecondaryEditor(id);
+      else selectPrimaryEditor(id);
+    },
+    [
+      openWebTab,
+      secondaryEditorIdSet,
+      selectPrimaryEditor,
+      selectSecondaryEditor,
+    ],
+  );
+
+  const handleNavigateWebTab = useCallback(
+    (id: number, url: string) => {
+      updateTab(id, { url });
+      rememberRecentWebUrl(url);
+    },
+    [updateTab],
+  );
+
   const handleOpenFileToSide = useCallback(
     (path: string) => {
       const existing = secondaryEditorTabs.find((tab) =>
@@ -905,7 +933,6 @@ export default function App() {
               }));
       setSecondaryEditorIds((ids) => (ids.includes(id) ? ids : [...ids, id]));
       setSecondaryEditorActiveId(id);
-      setFilePanelClosed(false);
       setActiveId(id);
       return id;
     },
@@ -930,7 +957,6 @@ export default function App() {
         void addRoot(path);
         return;
       }
-      setFilePanelClosed(false);
       const id = isMarkdownPath(path)
         ? newMarkdownTab(path, {
             activate: group === "primary",
@@ -1060,38 +1086,23 @@ export default function App() {
       ? activeTab.path
       : null;
 
-  const terminalOwnsFocus = useCallback(() => {
-    const target = document.activeElement;
-    return target instanceof Element && !!target.closest("[data-terminal-tab]");
-  }, []);
-
   const splitActivePaneInActiveTab = useCallback(
     (dir: "row" | "col") => {
-      const id = terminalOwnsFocus() ? terminalActiveId : activeId;
-      const tab = tabsRef.current.find((item) => item.id === id);
-      if (!tab || tab.kind !== "terminal") return;
-      splitActivePane(id, dir);
+      const t = tabsRef.current.find((x) => x.id === activeId);
+      if (!t || t.kind !== "terminal") return;
+      splitActivePane(activeId, dir);
     },
-    [activeId, splitActivePane, terminalActiveId, terminalOwnsFocus],
+    [activeId, splitActivePane],
   );
 
   const handleCloseTabOrPane = useCallback(() => {
-    const id = terminalOwnsFocus() ? terminalActiveId : activeId;
-    const tab = tabsRef.current.find((item) => item.id === id);
-    if (tab?.kind === "terminal" && leafIds(tab.paneTree).length > 1) {
-      closeActivePane(id);
+    const t = tabsRef.current.find((x) => x.id === activeId);
+    if (t?.kind === "terminal" && leafIds(t.paneTree).length > 1) {
+      closeActivePane(activeId);
       return;
     }
-    void handleClose(id);
-  }, [
-    activeId,
-    closeActivePane,
-    handleClose,
-    terminalActiveId,
-    terminalOwnsFocus,
-  ]);
-
-  const [zenMode, setZenMode] = useState(false);
+    void handleClose(activeId);
+  }, [activeId, closeActivePane, handleClose]);
 
   const shortcutHandlers = useMemo<ShortcutHandlers>(
     () => ({
@@ -1102,26 +1113,18 @@ export default function App() {
       "tab.close": handleCloseTabOrPane,
       "tab.next": () => stepSwitcher(1),
       "tab.prev": () => stepSwitcher(-1),
-      "tab.selectByIndex": (e) => selectTabByIndex(parseInt(e.key, 10) - 1),
+      "tab.selectByIndex": (e) => selectByIndex(parseInt(e.key, 10) - 1),
       "pane.splitRight": () => splitActivePaneInActiveTab("row"),
       "pane.splitDown": () => splitActivePaneInActiveTab("col"),
-      "pane.focusNext": () =>
-        focusNextPaneInTab(
-          terminalOwnsFocus() ? terminalActiveId : activeId,
-          1,
-        ),
-      "pane.focusPrev": () =>
-        focusNextPaneInTab(
-          terminalOwnsFocus() ? terminalActiveId : activeId,
-          -1,
-        ),
+      "pane.focusNext": () => focusNextPaneInTab(activeId, 1),
+      "pane.focusPrev": () => focusNextPaneInTab(activeId, -1),
       "terminal.clear": () => {
         clearFocusedTerminal();
       },
       "search.focus": () => searchInlineRef.current?.focus(),
       "settings.open": () => void openSettingsWindow(),
       "sidebar.toggle": toggleSidebar,
-      "explorer.focus": focusFiles,
+      "explorer.focus": toggleExplorerFocus,
       "view.zoomIn": zoomIn,
       "view.zoomOut": zoomOut,
       "view.zoomReset": zoomReset,
@@ -1133,13 +1136,11 @@ export default function App() {
       stepSwitcher,
       handleCloseTabOrPane,
       openNewTab,
-      selectTabByIndex,
+      selectByIndex,
       splitActivePaneInActiveTab,
       focusNextPaneInTab,
-      terminalActiveId,
-      terminalOwnsFocus,
       toggleSidebar,
-      focusFiles,
+      toggleExplorerFocus,
       zoomIn,
       zoomOut,
       zoomReset,
@@ -1259,15 +1260,12 @@ export default function App() {
     (activeTab?.kind !== "html" || activeTab.viewMode === "raw") &&
     !(
       activeTab?.kind === "editor" &&
-      activeTab.path.toLowerCase().endsWith(".pdf")
+      (activeTab.path.toLowerCase().endsWith(".pdf") ||
+        activeTab.path.toLowerCase().endsWith(".parquet"))
     );
 
   const searchTarget = useMemo<SearchTarget>(() => {
-    if (
-      activeTab?.kind === "terminal" &&
-      activeLeafId !== null &&
-      activeSearchAddon
-    )
+    if (isTerminalTab && activeLeafId !== null && activeSearchAddon)
       return {
         kind: "terminal",
         addon: activeSearchAddon,
@@ -1280,15 +1278,8 @@ export default function App() {
         focus: () => activeEditorHandle.focus(),
         canReplace: activeDocumentCanReplace,
       };
-    if (isTerminalTab && activeLeafId !== null && activeSearchAddon)
-      return {
-        kind: "terminal",
-        addon: activeSearchAddon,
-        focus: () => terminalRefs.current.get(activeLeafId)?.focus(),
-      };
     return null;
   }, [
-    activeTab?.kind,
     isTerminalTab,
     isSearchableDocumentTab,
     activeLeafId,
@@ -1359,7 +1350,10 @@ export default function App() {
   const shell = (
     <ThemeProvider>
       {showWelcome && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-background">
+        <div
+          data-web-overlay="true"
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-background"
+        >
           <div className="w-[min(640px,90vw)] rounded-2xl border bg-card p-10 text-center shadow-2xl">
             <h1 className="mb-5 text-3xl font-semibold tracking-tight">
               欢迎使用 Codev
@@ -1373,7 +1367,7 @@ export default function App() {
               业务生产的高效桌面工作台。
             </p>
             <p className="mb-8 text-sm leading-6 text-muted-foreground">
-              支持文件树、阅读器、终端，以及 Pi Agent 等插件系统。
+              支持文件树、阅读器、终端，以及统一多代理 Agent 工作区。
             </p>
             <button
               type="button"
@@ -1381,9 +1375,18 @@ export default function App() {
               onClick={() => {
                 const sizes = completeWelcome(installStamp, window.innerWidth);
                 persistSidebarCollapsed(false);
+                persistTerminalCollapsed(false);
                 sidebarWidthRef.current = sizes.sidebar;
+                terminalWidthRef.current = sizes.terminal;
+                firstLayoutPending.current = true;
+                setRightDockView("terminal");
+                if (terminalTabs.length === 0) openNewTab();
                 requestAnimationFrame(() => {
-                  sidebarRef.current?.resize(`${sizes.sidebar}px`);
+                  requestAnimationFrame(() => {
+                    sidebarRef.current?.resize(`${sizes.sidebar}px`);
+                    terminalPanelRef.current?.resize(`${sizes.terminal}px`);
+                    firstLayoutPending.current = false;
+                  });
                 });
                 setShowWelcome(false);
               }}
@@ -1400,208 +1403,168 @@ export default function App() {
           {!zenMode && (
             <Header
               onToggleSidebar={toggleSidebar}
+              notepadSlotRef={setHeaderNotepadHost}
               onOpenSettings={() => void openSettingsWindow()}
-              terminalPanelCollapsed={rightDockView !== "terminal"}
+              terminalPanelCollapsed={terminalPanelCollapsed}
               onToggleTerminalPanel={() => {
-                if (rightDockView === "terminal" && piAgentEnabled) {
-                  selectDockTab("pi");
-                } else if (terminalTabs.length === 0) openNewTab();
-                else selectDockTab("terminal");
+                if (terminalTabs.length === 0) openNewTab();
+                else if (terminalPanelCollapsed) expandTerminalPanel();
+                else terminalPanelRef.current?.collapse();
               }}
               searchTarget={searchTarget}
               searchRef={searchInlineRef}
               openFileTabs={fileTabs}
               activeFileId={isTerminalTab ? null : activeId}
               onSelectFile={focusEditor}
+              onOpenWebUrl={handleOpenWebUrl}
             />
           )}
 
           <main className="zoom-content flex min-h-0 flex-1 flex-col">
-            <ResizablePanelGroup
-              elementRef={panelGroupElementRef}
-              orientation="horizontal"
-              className="min-h-0 flex-1"
-              onLayoutChanged={(
-                _: Layout,
-                { isUserInteraction }: LayoutChangedMeta,
-              ) => {
-                if (!hasMeasurablePanelLayout()) return;
-                const width = sidebarRef.current?.getSize().inPixels ?? 0;
-                persistSidebarWidth(width, isUserInteraction);
-              }}
-            >
-              <ResizablePanel
-                id="sidebar"
-                panelRef={sidebarRef}
-                groupResizeBehavior="preserve-pixel-size"
-                defaultSize={
-                  initialSidebarCollapsed
-                    ? "0px"
-                    : `${sidebarWidthRef.current}px`
-                }
-                minSize={`${SIDEBAR_MIN_WIDTH}px`}
-                collapsible
-                collapsedSize={0}
-                onResize={(size) => {
-                  if (!hasMeasurablePanelLayout()) return;
-                  persistSidebarCollapsed(size.inPixels <= 0);
-                }}
-              >
-                <div className="flex h-full min-h-0 flex-col border-r border-border/60 bg-card">
-                  <div
-                    className="flex h-9 shrink-0 items-center gap-1 border-b border-border/60 px-2"
-                    aria-label="工作区导航"
-                  >
-                    <Button
-                      type="button"
-                      variant={sidebarMode === "agent" ? "secondary" : "ghost"}
-                      size="xs"
-                      className="rounded-md"
-                      onClick={() => setSidebarMode("agent")}
-                    >
-                      Agent
-                    </Button>
-                    <Button
-                      type="button"
-                      variant={
-                        sidebarMode === "files" || sidebarMode === "git"
-                          ? "secondary"
-                          : "ghost"
-                      }
-                      size="xs"
-                      className="rounded-md"
-                      onClick={() => setSidebarMode("files")}
-                    >
-                      文件
-                    </Button>
-                    <Button
-                      type="button"
-                      variant={
-                        sidebarMode === "workspace" ? "secondary" : "ghost"
-                      }
-                      size="xs"
-                      className="rounded-md"
-                      onClick={() => setSidebarMode("workspace")}
-                    >
-                      工作区
-                    </Button>
-                  </div>
-                  <div className="relative min-h-0 flex-1">
-                    <div
-                      ref={setPiSidebarTarget}
-                      data-testid="workspace-pi-sidebar"
-                      className={
-                        sidebarMode === "agent" && piAgentEnabled
-                          ? "absolute inset-0"
-                          : "hidden absolute inset-0"
-                      }
-                    />
-                    {sidebarMode === "agent" &&
-                      !piAgentEnabled &&
-                      pluginStateHydrated && (
-                        <div className="flex h-full flex-col items-center justify-center gap-3 px-4 text-center text-xs text-muted-foreground">
-                          <p>
-                            Pi Agent 尚未启用。启用后可在这里管理项目和会话。
-                          </p>
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => void openSettingsWindow()}
-                          >
-                            打开插件设置
-                          </Button>
-                        </div>
-                      )}
-                    <div
-                      className={
-                        sidebarMode === "files"
-                          ? "absolute inset-0"
-                          : "hidden absolute inset-0"
-                      }
-                    >
-                      <FileExplorer
-                        ref={explorerRef}
-                        roots={workspaceRoots}
-                        activeRoot={activeRoot}
-                        onAddRoot={(p) => void addRoot(p)}
-                        onRemoveRoot={(p) => void removeRoot(p)}
-                        onRenameRoot={renameWorkspaceRoot}
-                        onReorderRoot={reorderRoot}
-                        onSetActiveRoot={(p) => void setActiveRoot(p)}
-                        onOpenGit={
-                          gitEnabled
-                            ? (root) => {
-                                void setActiveRoot(root);
-                                setSidebarMode("git");
-                              }
-                            : undefined
-                        }
-                        activeFilePath={explorerActiveFilePath}
-                        onOpenFile={handleOpenFile}
-                        onOpenFileToSide={handleOpenFileToSide}
-                        onPathRenamed={handlePathRenamed}
-                        onPathDeleted={handlePathDeleted}
-                        onRevealInTerminal={cdInNewTab}
-                        pathDropTarget={explorerPathDropTarget}
-                      />
-                    </div>
-                    {sidebarMode === "git" && gitEnabled && (
-                      <GitPanel
-                        key={activeRoot}
-                        root={activeRoot}
-                        onBack={() => setSidebarMode("files")}
-                        onOpenDiff={(repo, change, diff) => {
-                          setFilePanelClosed(false);
-                          openGitDiffTab({
-                            repoRoot: repo.root,
-                            path: change.path,
-                            diff,
-                          });
-                        }}
-                        onOpenHistory={(repo, commits) => {
-                          setFilePanelClosed(false);
-                          openGitHistoryTab({ repoRoot: repo.root, commits });
-                        }}
-                      />
-                    )}
-                    {sidebarMode === "workspace" && (
-                      <WorkspaceSidebar
-                        activeRoot={activeRoot}
-                        workspaceRoots={workspaceRoots}
-                        onSetActiveRoot={(path) => void setActiveRoot(path)}
-                        onShowFiles={showFiles}
-                      />
-                    )}
-                  </div>
-                </div>
-              </ResizablePanel>
-              <ResizableHandle withHandle />
-              <ResizablePanel id="main-content" minSize="220px">
-                <ResizablePanelGroup
-                  orientation="horizontal"
-                  className="h-full min-h-0 min-w-0"
-                  elementRef={filePanelGroupElementRef}
-                  onLayoutChanged={(_, { isUserInteraction }) => {
-                    if (filePanelOpen) {
-                      persistFilePanelWidth(
-                        filePanelRef.current?.getSize().inPixels ?? 0,
-                        isUserInteraction,
-                      );
-                    }
+            {(() => {
+              const sidebarPanel = (
+                <ResizablePanel
+                  key="sidebar"
+                  id="sidebar"
+                  panelRef={sidebarRef}
+                  defaultSize={
+                    needsInitialLayout
+                      ? `${initialFirstSizes.sidebar}px`
+                      : initialSidebarCollapsed
+                        ? "0px"
+                        : `${sidebarWidthRef.current}px`
+                  }
+                  minSize={`${SIDEBAR_MIN_WIDTH}px`}
+                  collapsible
+                  collapsedSize={0}
+                  onResize={(size) => {
+                    if (!hasMeasurablePanelLayout()) return;
+                    persistSidebarCollapsed(size.inPixels <= 0);
                   }}
                 >
-                  <ResizablePanel id="main-activity" minSize="180px">
-                    <div className="flex h-full min-h-0 flex-col bg-card">
+                  <div
+                    className={`flex h-full min-h-0 flex-col bg-card ${
+                      dockSide === "left"
+                        ? "border-l border-border/60"
+                        : "border-r border-border/60"
+                    }`}
+                  >
+                    <div className="min-h-0 flex-1 codev-panel-in">
+                      <PanelErrorBoundary title="文件树">
+                        <FileExplorer
+                          ref={explorerRef}
+                          roots={workspaceRoots}
+                          activeRoot={activeRoot}
+                          onAddRoot={(p) => void addRoot(p)}
+                          onRemoveRoot={(p) => void removeRoot(p)}
+                          onRenameRoot={renameWorkspaceRoot}
+                          onReorderRoot={reorderRoot}
+                          onSetActiveRoot={(p) => void setActiveRoot(p)}
+                          onOpenGit={
+                            gitUiEnabled
+                              ? (root) => {
+                                  void setActiveRoot(root);
+                                  setVcsModalRoot(root);
+                                  setVcsModalOpen(true);
+                                }
+                              : undefined
+                          }
+                          onOpenGitDiff={(input) => openGitDiffTab(input)}
+                          activeFilePath={explorerActiveFilePath}
+                          onOpenFile={handleOpenFile}
+                          onOpenFileToSide={handleOpenFileToSide}
+                          onPathRenamed={handlePathRenamed}
+                          onPathDeleted={handlePathDeleted}
+                          onRevealInTerminal={cdInNewTab}
+                          pathDropTarget={explorerPathDropTarget}
+                        />
+                      </PanelErrorBoundary>
+                    </div>
+                  </div>
+                </ResizablePanel>
+              );
+
+              const mainPanel = (
+                <ResizablePanel
+                  key="main-content"
+                  id="main-content"
+                  minSize="60px"
+                >
+                  <WorkspaceSurface
+                    primaryTabs={primaryEditorTabs}
+                    primaryActiveId={primaryActiveId}
+                    secondaryTabs={secondaryEditorTabs}
+                    secondaryActiveId={secondaryActiveId}
+                    workspaceRoots={workspaceRoots}
+                    onSelectPrimary={selectPrimaryEditor}
+                    onSelectSecondary={selectSecondaryEditor}
+                    onClose={handleClose}
+                    onCloseTabsToLeft={handleCloseTabsToLeftInGroup}
+                    onCloseTabsToRight={handleCloseTabsToRightInGroup}
+                    onCloseAllTabs={handleCloseAllTabsInGroup}
+                    onPin={pinTab}
+                    onRename={handleRenameTab}
+                    onReorderPrimary={reorderPrimaryEditors}
+                    onReorderSecondary={reorderSecondaryEditors}
+                    onOverrideLanguage={setOverrideLanguage}
+                    onMoveToGroup={moveEditorToGroup}
+                    registerEditorHandle={registerEditorHandle}
+                    onEditorDirtyChange={handleEditorDirty}
+                    onSetMarkdownView={setMarkdownView}
+                    onSetHtmlView={setHtmlView}
+                    onNavigateWebTab={handleNavigateWebTab}
+                    onFocusSearch={() => searchInlineRef.current?.focus()}
+                    onFocusEditor={focusEditor}
+                    onOpenGitDiff={(input) => openGitDiffTab(input)}
+                  />
+                </ResizablePanel>
+              );
+
+              const dockPanel = (
+                <ResizablePanel
+                  key="terminal-panel"
+                  id="terminal-panel"
+                  panelRef={terminalPanelRef}
+                  defaultSize={
+                    needsInitialLayout
+                      ? `${initialFirstSizes.terminal}px`
+                      : initialTerminalCollapsed || terminalTabs.length === 0
+                        ? "0px"
+                        : `${terminalWidthRef.current}px`
+                  }
+                  minSize={`${TERMINAL_MIN_WIDTH}px`}
+                  collapsible
+                  collapsedSize={0}
+                  onResize={(size) => {
+                    if (!hasMeasurablePanelLayout()) return;
+                    persistTerminalCollapsed(size.inPixels <= 1);
+                  }}
+                >
+                  <div
+                    className={`flex h-full min-h-0 flex-col bg-card ${
+                      dockSide === "left" ? "border-r border-border/60" : ""
+                    }`}
+                  >
+                    {pluginEnabled && (
                       <header
                         ref={dockReorder.headerRef}
                         className="flex h-8 shrink-0 items-center gap-1 border-b border-border/60 px-2"
                       >
-                        {primaryDockTabs.map((tab, index) => {
+                        {dockTabs.map((tab, index) => {
                           const active =
                             tab === "terminal"
-                              ? showMainTerminal
-                              : !showMainTerminal && toolView === tab;
-                          const label = tab === "terminal" ? "终端" : "Pi";
+                              ? rightDockView === "terminal"
+                              : rightDockView === "tools" && toolView === tab;
+                          const label =
+                            tab === "terminal"
+                              ? "终端"
+                              : tab === "json"
+                                ? "JSON格式化"
+                                : tab === "diff"
+                                  ? "文本对照"
+                                  : tab === "git-inbox"
+                                    ? "Git 收件箱"
+                                    : "Agent";
                           return (
                             <Fragment key={tab}>
                               {dockReorder.dropIndex === index && (
@@ -1612,7 +1575,7 @@ export default function App() {
                               )}
                               <button
                                 type="button"
-                                className={`h-6 cursor-grab rounded-sm px-2 text-[11px] active:cursor-grabbing ${
+                                className={`flex h-6 cursor-grab items-center gap-1 rounded-sm px-2 text-[11px] active:cursor-grabbing ${
                                   active
                                     ? "bg-accent text-foreground"
                                     : "text-muted-foreground hover:bg-muted"
@@ -1620,153 +1583,174 @@ export default function App() {
                                 onClick={() => selectDockTab(tab)}
                                 {...dockReorder.tabProps(tab)}
                               >
-                                {label}
+                                <span>{label}</span>
+                                {tab === "agent" && agentUnreadCount > 0 && (
+                                  <span className="rounded-full bg-primary/20 px-1 text-[9.5px] font-semibold text-primary">
+                                    {agentUnreadCount > 9
+                                      ? "9+"
+                                      : agentUnreadCount}
+                                  </span>
+                                )}
+                                {tab === "git-inbox" &&
+                                  totalForgeUnread > 0 && (
+                                    <span className="rounded-full bg-primary/20 px-1 text-[9.5px] font-semibold text-primary">
+                                      {totalForgeUnread}
+                                    </span>
+                                  )}
                               </button>
                             </Fragment>
                           );
                         })}
-                        {dockReorder.dropIndex === primaryDockTabs.length && (
+                        {dockReorder.dropIndex === dockTabs.length && (
                           <span
                             aria-hidden="true"
                             className="h-5 w-0.5 shrink-0 rounded-full bg-accent"
                           />
                         )}
                         <div className="flex-1" />
+                        <button
+                          type="button"
+                          title={
+                            dockSide === "right"
+                              ? "左右切换 Agent 与文件树位置（当前：Agent 在右）"
+                              : "左右切换 Agent 与文件树位置（当前：Agent 在左）"
+                          }
+                          aria-label="左右切换文件树与 Agent 面板位置"
+                          className="flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                          onClick={() =>
+                            setDockSide((prev) =>
+                              prev === "right" ? "left" : "right",
+                            )
+                          }
+                        >
+                          <HugeiconsIcon icon={ArrowLeftRightIcon} size={13} />
+                        </button>
                       </header>
-                      <div className="relative min-h-0 flex-1">
+                    )}
+                    <div className="relative min-h-0 flex-1">
+                      <div
+                        className={
+                          rightDockView === "terminal"
+                            ? "absolute inset-0"
+                            : "hidden absolute inset-0"
+                        }
+                      >
+                        <TerminalPanel
+                          tabs={terminalTabs}
+                          showHeader={!pluginEnabled}
+                          visible={
+                            rightDockView === "terminal" &&
+                            !terminalPanelCollapsed
+                          }
+                          activeId={terminalActiveId}
+                          onSelect={setActiveId}
+                          onClose={handleClose}
+                          onNew={openNewTab}
+                          onDuplicate={newTab}
+                          onShowTerminals={showTerminals}
+                          onRename={handleRenameTab}
+                          onReorder={reorderTerminals}
+                          registerHandle={registerTerminalHandle}
+                          onSearchReady={handleSearchReady}
+                          onCwd={handleTerminalCwd}
+                          onExit={handleLeafExit}
+                          onFocusLeaf={handleFocusLeaf}
+                        />
+                      </div>
+                      {pluginEnabled && (
                         <div
                           className={
-                            showMainTerminal
+                            rightDockView === "tools"
                               ? "absolute inset-0"
                               : "hidden absolute inset-0"
                           }
                         >
-                          {(terminalVisited || mainViewMounted) && (
-                            <TerminalPanel
-                              tabs={terminalTabs}
-                              showHeader={false}
-                              visible={showMainTerminal}
-                              activeId={terminalActiveId}
-                              onSelect={(id) => {
-                                setTerminalVisited(true);
-                                setActiveId(id);
-                              }}
-                              onClose={handleClose}
-                              onNew={openNewTab}
-                              onDuplicate={newTab}
-                              onShowTerminals={showTerminals}
-                              onRename={handleRenameTab}
-                              onReorder={reorderTerminals}
-                              registerHandle={registerTerminalHandle}
-                              onSearchReady={handleSearchReady}
-                              onCwd={handleTerminalCwd}
-                              onExit={handleLeafExit}
-                              onFocusLeaf={handleFocusLeaf}
-                            />
-                          )}
+                          <ToolPanel
+                            tool={toolView}
+                            active={rightDockView === "tools"}
+                            dockSide={dockSide}
+                            onOpenFile={(path) => handleOpenFile(path, false)}
+                            onOpenDiff={(path, diff, options) => {
+                              const normalized = path
+                                .replace(/\\/g, "/")
+                                .replace(/^\/+([A-Za-z]:\/)/u, "$1");
+                              const matchedRoot = workspaceRoots.find((root) =>
+                                normalized.toLowerCase().startsWith(
+                                  root
+                                    .replace(/\\/g, "/")
+                                    .replace(/^\/+([A-Za-z]:\/)/u, "$1")
+                                    .toLowerCase(),
+                                ),
+                              );
+                              const parent =
+                                normalized.replace(/[\\/][^\\/]+$/, "") ||
+                                normalized;
+                              const repoRoot = matchedRoot ?? parent;
+                              const normRepo = repoRoot
+                                .replace(/\\/g, "/")
+                                .replace(/^\/+([A-Za-z]:\/)/u, "$1")
+                                .replace(/\/+$/, "");
+                              const relPath = normalized
+                                .toLowerCase()
+                                .startsWith(`${normRepo.toLowerCase()}/`)
+                                ? normalized.slice(normRepo.length + 1)
+                                : normalized;
+                              openGitDiffTab({
+                                repoRoot: normRepo,
+                                path: relPath,
+                                diff,
+                                activate: options?.activate,
+                              });
+                            }}
+                            workspaceRoots={workspaceRoots}
+                            activeRoot={activeRoot}
+                            onAddWorkspaceRoot={(path) => void addRoot(path)}
+                          />
                         </div>
-                        {pluginStateHydrated && (
-                          <div
-                            className={
-                              !showMainTerminal
-                                ? "absolute inset-0"
-                                : "hidden absolute inset-0"
-                            }
-                          >
-                            <ToolPanel
-                              tool={toolView}
-                              active={!showMainTerminal}
-                              piSidebarTarget={piSidebarTarget}
-                              onShowPi={() => selectDockTab("pi")}
-                              onOpenFile={(path) => handleOpenFile(path, false)}
-                              onOpenDiff={(path, diff) => {
-                                const normalized = path.replace(/\\/g, "/");
-                                const matchedRoot = workspaceRoots.find(
-                                  (root) =>
-                                    normalized
-                                      .toLowerCase()
-                                      .startsWith(
-                                        root.replace(/\\/g, "/").toLowerCase(),
-                                      ),
-                                );
-                                const parent =
-                                  path.replace(/[\\/][^\\/]+$/, "") || path;
-                                setFilePanelClosed(false);
-                                openGitDiffTab({
-                                  repoRoot: matchedRoot ?? parent,
-                                  path,
-                                  diff,
-                                });
-                              }}
-                              workspaceRoots={workspaceRoots}
-                              onAddWorkspaceRoot={(path) => void addRoot(path)}
-                            />
-                          </div>
-                        )}
-                      </div>
+                      )}
                     </div>
-                  </ResizablePanel>
-                  <ResizableHandle
-                    withHandle
-                    className={filePanelOpen ? undefined : "hidden"}
-                  />
-                  <ResizablePanel
-                    id="file-preview"
-                    panelRef={filePanelRef}
-                    defaultSize={
-                      filePanelOpen
-                        ? `${filePanelDefaultSize.current}px`
-                        : "0px"
-                    }
-                    minSize={filePanelOpen ? "220px" : "0px"}
-                    groupResizeBehavior="preserve-pixel-size"
-                    maxSize={filePanelOpen ? undefined : "0px"}
-                  >
-                    <div
-                      className="relative flex h-full min-h-0 min-w-0 flex-col bg-background"
-                      aria-hidden={!filePanelOpen}
-                    >
-                      <div className="flex h-8 shrink-0 items-center justify-end border-b border-border/60 px-1">
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label="关闭文件分屏"
-                          title="关闭文件分屏"
-                          onClick={() => setFilePanelClosed(true)}
-                        >
-                          ×
-                        </Button>
-                      </div>
-                      <div className="relative min-h-0 flex-1">
-                        <WorkspaceSurface
-                          primaryTabs={primaryEditorTabs}
-                          primaryActiveId={primaryActiveId}
-                          secondaryTabs={secondaryEditorTabs}
-                          secondaryActiveId={secondaryActiveId}
-                          workspaceRoots={workspaceRoots}
-                          onSelectPrimary={selectPrimaryEditor}
-                          onSelectSecondary={selectSecondaryEditor}
-                          onClose={handleClose}
-                          onCloseTabsToRight={handleCloseTabsToRightInGroup}
-                          onPin={pinTab}
-                          onRename={handleRenameTab}
-                          onReorderPrimary={reorderPrimaryEditors}
-                          onReorderSecondary={reorderSecondaryEditors}
-                          onOverrideLanguage={setOverrideLanguage}
-                          onMoveToGroup={moveEditorToGroup}
-                          registerEditorHandle={registerEditorHandle}
-                          onEditorDirtyChange={handleEditorDirty}
-                          onSetMarkdownView={setMarkdownView}
-                          onSetHtmlView={setHtmlView}
-                          onFocusSearch={() => searchInlineRef.current?.focus()}
-                          onFocusEditor={focusEditor}
-                        />
-                      </div>
-                    </div>
-                  </ResizablePanel>
+                  </div>
+                </ResizablePanel>
+              );
+
+              return (
+                <ResizablePanelGroup
+                  key={dockSide}
+                  elementRef={panelGroupElementRef}
+                  orientation="horizontal"
+                  className="min-h-0 flex-1"
+                  onLayoutChanged={(
+                    _: Layout,
+                    { isUserInteraction }: LayoutChangedMeta,
+                  ) => {
+                    if (!hasMeasurablePanelLayout()) return;
+                    const width = sidebarRef.current?.getSize().inPixels ?? 0;
+                    persistSidebarWidth(width, isUserInteraction);
+                    const terminalWidth =
+                      terminalPanelRef.current?.getSize().inPixels ?? 0;
+                    persistTerminalWidth(terminalWidth, isUserInteraction);
+                  }}
+                >
+                  {dockSide === "left" ? (
+                    <>
+                      {dockPanel}
+                      <ResizableHandle withHandle />
+                      {mainPanel}
+                      <ResizableHandle withHandle />
+                      {sidebarPanel}
+                    </>
+                  ) : (
+                    <>
+                      {sidebarPanel}
+                      <ResizableHandle withHandle />
+                      {mainPanel}
+                      <ResizableHandle withHandle />
+                      {dockPanel}
+                    </>
+                  )}
                 </ResizablePanelGroup>
-              </ResizablePanel>
-            </ResizablePanelGroup>
+              );
+            })()}
           </main>
 
           <Toaster position="bottom-right" />
@@ -1792,7 +1776,29 @@ export default function App() {
             onCreated={(path) => handleOpenFile(path)}
           />
 
-          {notepadEnabled && <NotepadPopover />}
+          {gitUiEnabled && (
+            <VcsModal
+              open={vcsModalOpen}
+              onOpenChange={setVcsModalOpen}
+              workspaceRoots={workspaceRoots}
+              initialRoot={vcsModalRoot ?? activeRoot}
+              onOpenDiff={(input) => openGitDiffTab(input)}
+              onOpenHistory={({ repoRoot, commits }) =>
+                openGitHistoryTab({ repoRoot, commits })
+              }
+              onSwitchWorkspaceRoot={(cwd) => {
+                void addRoot(cwd);
+                void setActiveRoot(cwd);
+              }}
+            />
+          )}
+
+          {notepadEnabled && (
+            <NotepadPopover
+              dockHost={hasActiveWebTab ? headerNotepadHost : null}
+            />
+          )}
+          <GlobalTitleTooltip />
           <ImageLightbox />
           <CloseDialogs
             tabs={tabs}

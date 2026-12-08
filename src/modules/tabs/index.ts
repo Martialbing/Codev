@@ -6,8 +6,10 @@ export {
   MAX_PANES_PER_TAB,
   useTabs,
   nextActiveInSpace,
+  planCloseTabsToLeft,
   planCloseTabsToRight,
   planCloseOtherTabs,
+  planCloseAllTabs,
   type CloseTabsPlan,
   type Tab,
   type EditorTab,
@@ -15,6 +17,7 @@ export {
   type HtmlViewMode,
   type MarkdownTab,
   type MarkdownViewMode,
+  type WebTab,
 } from "./lib/useTabs";
 export { useWorkspaceCwd } from "./lib/useWorkspaceCwd";
 export { useWorkspaceRoots } from "./lib/useWorkspaceRoots";
