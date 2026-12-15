@@ -1,4 +1,17 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import {
+  readNullableString,
+  STORAGE_KEYS,
+  writeString,
+} from "@/lib/clientStorage";
+import {
+  DEFAULT_THEME_ID,
+  loadPreferences,
+  onPreferencesChange,
+  setTheme as persistTheme,
+  setThemeId as persistThemeId,
+  type ThemePref,
+} from "@/modules/settings";
+import { isTauri, setWindowMaterial } from "@/shared/ipc";
 import {
   createContext,
   useCallback,
@@ -7,14 +20,6 @@ import {
   useMemo,
   useState,
 } from "react";
-import {
-  DEFAULT_THEME_ID,
-  loadPreferences,
-  onPreferencesChange,
-  setTheme as persistTheme,
-  setThemeId as persistThemeId,
-  type ThemePref,
-} from "@/modules/settings/store";
 import { applyTheme, clearTheme } from "./applyTheme";
 import { listCustomThemes, onCustomThemesChange } from "./customThemes";
 import { SurfaceLayer } from "./SurfaceLayer";
@@ -40,34 +45,23 @@ type ThemeProviderState = {
 
 const ThemeProviderContext = createContext<ThemeProviderState | null>(null);
 
-const FAST_PATH_KEY = "codev-ui-theme-shadow";
-const FAST_PATH_THEME_ID = "codev-ui-theme-id-shadow";
-
 function readFastMode(fallback: ThemePref): ThemePref {
   if (typeof window === "undefined") return fallback;
-  const v = window.localStorage.getItem(FAST_PATH_KEY);
+  const v = readNullableString(STORAGE_KEYS.themeFastMode);
   return v === "dark" || v === "light" || v === "system" ? v : fallback;
 }
 
 function writeFastMode(t: ThemePref): void {
-  try {
-    window.localStorage.setItem(FAST_PATH_KEY, t);
-  } catch {
-    /* ignore */
-  }
+  writeString(STORAGE_KEYS.themeFastMode, t);
 }
 
 function readFastThemeId(): string {
   if (typeof window === "undefined") return DEFAULT_THEME_ID;
-  return window.localStorage.getItem(FAST_PATH_THEME_ID) ?? DEFAULT_THEME_ID;
+  return readNullableString(STORAGE_KEYS.themeFastId) ?? DEFAULT_THEME_ID;
 }
 
 function writeFastThemeId(id: string): void {
-  try {
-    window.localStorage.setItem(FAST_PATH_THEME_ID, id);
-  } catch {
-    /* ignore */
-  }
+  writeString(STORAGE_KEYS.themeFastId, id);
 }
 
 function resolveTheme(id: string, custom: Theme[]): Theme {
@@ -93,6 +87,7 @@ export function ThemeProvider({
   );
 
   useEffect(() => {
+    if (!isTauri()) return;
     let alive = true;
     void loadPreferences().then((p) => {
       if (!alive) return;
@@ -120,6 +115,7 @@ export function ThemeProvider({
   }, []);
 
   useEffect(() => {
+    if (!isTauri()) return;
     let alive = true;
     void listCustomThemes().then((list) => {
       if (alive) setCustomThemes(list);
@@ -168,12 +164,20 @@ export function ThemeProvider({
     const glass = activeTheme.material === "frosted-glass";
     if (!glass) delete root.dataset.nativeGlass;
     if (isTauri()) {
-      void invoke<boolean>("set_window_material", {
+      const followSystem = mode === "system";
+      void setWindowMaterial({
         glass,
         dark: resolvedMode === "dark",
+        followSystem,
       })
         .then((enabled) => {
-          if (active) root.dataset.nativeGlass = enabled ? "true" : "false";
+          if (!active) return;
+          root.dataset.nativeGlass = enabled ? "true" : "false";
+          if (followSystem) {
+            setSystemDark(
+              window.matchMedia("(prefers-color-scheme: dark)").matches,
+            );
+          }
         })
         .catch((error) => {
           if (active) root.dataset.nativeGlass = "false";
@@ -183,19 +187,19 @@ export function ThemeProvider({
     return () => {
       active = false;
     };
-  }, [activeTheme.material, resolvedMode]);
+  }, [activeTheme.material, mode, resolvedMode]);
 
   const setMode = useCallback((next: ThemePref) => {
     setModeState(next);
     writeFastMode(next);
-    void persistTheme(next);
+    if (isTauri()) void persistTheme(next);
   }, []);
 
   const setThemeId = useCallback((id: string) => {
     setPreviewId(null);
     setThemeIdState(id);
     writeFastThemeId(id);
-    void persistThemeId(id);
+    if (isTauri()) void persistThemeId(id);
   }, []);
 
   const previewThemeId = useCallback((id: string | null) => {

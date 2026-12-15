@@ -30,6 +30,8 @@ stats.html
 
 # Target-suffixed Tauri sidecars generated during local builds
 src-tauri/binaries/
+target
+.cargo/config.toml
 src-tauri/target
 src-tauri/.cargo/config.toml
 
@@ -55,6 +57,8 @@ docs/**
 !docs/Codev-版本发布说明/**
 !docs/agent-harness-rebuild/
 !docs/agent-harness-rebuild/**
+!docs/twork-rebuild/
+!docs/twork-rebuild/**
 !docs/readme-main.png
 !docs/**/*.png
 !docs/**/*.jpg

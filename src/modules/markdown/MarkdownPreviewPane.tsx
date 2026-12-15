@@ -1,12 +1,12 @@
 import { cn } from "@/lib/utils";
 import { currentWorkspaceEnv } from "@/modules/workspace";
-import type { EditorPaneHandle } from "@/modules/editor";
 import {
+  type EditorPaneHandle,
   findLiteralMatches,
   type TextSearchOptions,
   type TextSearchStatus,
-} from "@/modules/editor/lib/textSearch";
-import { invoke } from "@tauri-apps/api/core";
+} from "@/shared/text-search";
+import { fsReadFile, fsReplaceText } from "@/shared/ipc";
 import {
   forwardRef,
   memo,
@@ -19,7 +19,7 @@ import {
   useState,
 } from "react";
 import { Streamdown } from "streamdown";
-import { ZoomableImage } from "@/modules/reader/ZoomableImage";
+import { ZoomableImage } from "@/modules/reader";
 import { MarkdownLink } from "./MarkdownLink";
 import { MarkdownTable } from "./MarkdownTable";
 import { MarkdownToc } from "./MarkdownToc";
@@ -348,7 +348,7 @@ export const MarkdownPreviewPane = forwardRef<EditorPaneHandle, Props>(
     const loadContent = useCallback(async () => {
       setStatus({ kind: "loading" });
       try {
-        const res = await invoke<ReadResult>("fs_read_file", {
+        const res = await fsReadFile<ReadResult>({
           path,
           workspace: currentWorkspaceEnv(),
         });
@@ -441,7 +441,7 @@ export const MarkdownPreviewPane = forwardRef<EditorPaneHandle, Props>(
           const query = queryRef.current;
           const offset = matchesRef.current[index];
           if (!query || offset === undefined) return 0;
-          const replaced = await invoke<number>("fs_replace_text", {
+          const replaced = await fsReplaceText({
             path,
             query,
             replacement,
@@ -459,7 +459,7 @@ export const MarkdownPreviewPane = forwardRef<EditorPaneHandle, Props>(
         replaceAll: async (replacement: string) => {
           const query = queryRef.current;
           if (!query) return 0;
-          const replaced = await invoke<number>("fs_replace_text", {
+          const replaced = await fsReplaceText({
             path,
             query,
             replacement,

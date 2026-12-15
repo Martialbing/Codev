@@ -1,8 +1,7 @@
-import { invoke } from "@tauri-apps/api/core";
-import { LazyStore } from "@tauri-apps/plugin-store";
+import { createTauriLazyStore, isTauriRuntime } from "@/lib/tauriStore";
+import { appDbUiLoadAll, appDbUiSet } from "@/shared/ipc";
 
-const store = new LazyStore("codev-ui-state.json", {
-  defaults: {},
+const store = createTauriLazyStore("codev-ui-state.json", {
   autoSave: false,
 });
 const values = new Map<string, string>();
@@ -21,20 +20,13 @@ const legacyKeys = [
 ];
 let writes = Promise.resolve();
 
-function isTauriRuntime(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__)
-  );
-}
-
 /** 首次绘制前读取统一 SQLite 状态库（非 Tauri 测试环境回落到 LazyStore），仅在缺项时迁移旧记录。 */
 export async function initUiState(
   legacy: Pick<Storage, "getItem"> = localStorage,
 ): Promise<void> {
   if (isTauriRuntime()) {
     try {
-      const fromDb = await invoke<Record<string, string>>("app_db_ui_load_all");
+      const fromDb = await appDbUiLoadAll();
       for (const [key, value] of Object.entries(fromDb)) {
         if (typeof value === "string") values.set(key, value);
       }
@@ -43,7 +35,7 @@ export async function initUiState(
         for (const [key, value] of entries) {
           if (typeof value !== "string" || values.has(key)) continue;
           values.set(key, value);
-          await invoke("app_db_ui_set", { key, value });
+          await appDbUiSet(key, value);
         }
       }
       for (const key of legacyKeys) {
@@ -51,7 +43,7 @@ export async function initUiState(
         const value = legacy.getItem(key);
         if (value === null) continue;
         values.set(key, value);
-        await invoke("app_db_ui_set", { key, value });
+        await appDbUiSet(key, value);
       }
       return;
     } catch (error) {
@@ -85,7 +77,7 @@ export const uiState = {
       .then(async () => {
         if (isTauriRuntime()) {
           try {
-            await invoke("app_db_ui_set", { key, value });
+            await appDbUiSet(key, value);
             return;
           } catch (error) {
             console.warn("SQLite 保存界面状态失败，回落到文件存储", error);

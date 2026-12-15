@@ -1,4 +1,9 @@
 import {
+  readNullableString,
+  STORAGE_KEYS,
+  writeString,
+} from "@/lib/clientStorage";
+import {
   useCallback,
   useEffect,
   useMemo,
@@ -6,18 +11,16 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { isTauri } from "@/shared/ipc";
 import { useShallow } from "zustand/react/shallow";
 import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  PlusSignIcon,
-  Settings01Icon,
-  SidebarRight01Icon,
-  Maximize01Icon,
-  Minimize01Icon,
-  Analytics01Icon,
-  GridViewIcon,
-  Search01Icon,
-} from "@hugeicons/core-free-icons";
+import Settings01Icon from "@hugeicons/core-free-icons/Settings01Icon";
+import SidebarRight01Icon from "@hugeicons/core-free-icons/SidebarRight01Icon";
+import Maximize01Icon from "@hugeicons/core-free-icons/Maximize01Icon";
+import Minimize01Icon from "@hugeicons/core-free-icons/Minimize01Icon";
+import Analytics01Icon from "@hugeicons/core-free-icons/Analytics01Icon";
+import GridViewIcon from "@hugeicons/core-free-icons/GridViewIcon";
+import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ViewportCount, ViewportSlotActions } from "@/components/ViewportCount";
@@ -37,7 +40,7 @@ import {
 import {
   finishAgentProjectRequest,
   useAgentProjectRequest,
-} from "./agentProjectRequest";
+} from "@/shared/workspace-org";
 import { useNativeAgentDrop } from "./drop";
 import { isBusy, isChatWorkspace, type SessionView } from "./types";
 import "./agent.css";
@@ -64,7 +67,6 @@ function Conversation({
   const view = useAgentStore((s) => s.views[id]);
   const summary = useAgentStore((s) => s.sessions[id]);
   const selected = useAgentStore((s) => s.selected === id);
-  const mobile = useAgentStore((s) => s.mobile);
   const report = useAgentStore.getState().report;
   if (!view)
     return (
@@ -89,13 +91,7 @@ function Conversation({
         searchOpen={searchOpen}
         onCloseSearch={onCloseSearch}
       />
-      {mobile && view.harnessId === "pi-rust" ? (
-        <p className="agent-notice px-4">
-          Pi Rust 会话可在手机上查看，请在桌面继续对话。
-        </p>
-      ) : (
-        <AgentComposer session={view} />
-      )}
+      <AgentComposer session={view} />
     </>
   );
 }
@@ -154,30 +150,22 @@ export function AgentPane({
       setSidebar(true);
     }
   }, [mobile, state.selected, state.connection]);
-  const [sidebarWidth, setSidebarWidth] = useState(() => {
-    try {
-      return Math.max(
-        180,
-        Math.min(
-          420,
-          Number(localStorage.getItem("codev.agent.sidebar.width")) || 236,
-        ),
-      );
-    } catch {
-      return 236;
-    }
-  });
+  const [sidebarWidth, setSidebarWidth] = useState(() =>
+    Math.max(
+      180,
+      Math.min(
+        420,
+        Number(readNullableString(STORAGE_KEYS.agentSidebarWidth)) || 236,
+      ),
+    ),
+  );
   const [settings, setSettings] = useState<"pi" | "pi-rust" | null>(null);
   const [usage, setUsage] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [welcomeDismissed, setWelcomeDismissed] = useState(() => {
-    try {
-      return localStorage.getItem("codev.agent.welcomeDismissed") === "1";
-    } catch {
-      return false;
-    }
-  });
+  const [welcomeDismissed, setWelcomeDismissed] = useState(
+    () => readNullableString(STORAGE_KEYS.agentWelcomeDismissed) === "1",
+  );
   const [renamingSlot, setRenamingSlot] = useState<string | null>(null);
   const [slotTitle, setSlotTitle] = useState("");
   const [width, setWidth] = useState(800);
@@ -207,18 +195,15 @@ export function AgentPane({
   useEffect(() => {
     if (mobile) return;
     const timer = setTimeout(() => {
-      try {
-        localStorage.setItem("codev.agent.sidebar.width", String(sidebarWidth));
-      } catch {
-        /* optional layout persistence */
-      }
+      writeString(STORAGE_KEYS.agentSidebarWidth, String(sidebarWidth));
     }, 180);
     return () => clearTimeout(timer);
   }, [sidebarWidth, mobile]);
   useEffect(() => {
-    if (!mobile) void state.initDesktop().catch(report);
-  }, [mobile, state.initDesktop, report]);
-  useNativeAgentDrop(!mobile && active);
+    if (!isTauri()) return;
+    void state.initDesktop().catch(() => {});
+  }, [state.initDesktop]);
+  useNativeAgentDrop(isTauri() && active);
   useEffect(() => {
     if (
       mobile ||
@@ -319,7 +304,15 @@ export function AgentPane({
     finishDrag();
   };
   const addDirectory = async () => {
-    if (mobile) return;
+    if (mobile) {
+      const raw = window.prompt("输入宿主机工作区完整路径（例如 D:\\projects\\my-app 或 /home/user/repo）：");
+      const cwd = raw?.trim();
+      if (cwd) {
+        await state.addWorkspace(cwd);
+        onAddWorkspaceRoot?.(cwd);
+      }
+      return;
+    }
     const { open } = await import("@tauri-apps/plugin-dialog");
     const cwd = await open({
       directory: true,
@@ -402,42 +395,6 @@ export function AgentPane({
       }}
     >
       <header className="agent-header">
-        {mobile && (
-          <div className="agent-header-new">
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-6 gap-1 px-2 text-[11px]"
-              title="在当前选定工作区使用所选代理新建会话"
-              aria-label="新建会话"
-              disabled={
-                !state.workspaceId ||
-                creating ||
-                state.connection !== "connected"
-              }
-              onClick={() => void create()}
-            >
-              <HugeiconsIcon icon={PlusSignIcon} size={13} />
-              <span>新建</span>
-            </Button>
-            <select
-              className="agent-harness-picker"
-              aria-label="新建会话时使用的代理"
-              title="新建会话默认代理（仅影响点击“新建”时创建的会话，不会改变已有会话的底层代理）"
-              value={state.harnessId}
-              onChange={(e) => state.setHarness(e.target.value)}
-            >
-              {state.harnesses
-                .filter((h) => h.id !== "pi-rust" || h.installed)
-                .map((h) => (
-                  <option key={h.id} value={h.id}>
-                    {h.displayName}
-                    {!h.installed ? "（待配置）" : ""}
-                  </option>
-                ))}
-            </select>
-          </div>
-        )}
         <Button
           variant="ghost"
           size="icon-sm"
@@ -564,11 +521,7 @@ export function AgentPane({
             type="button"
             onClick={() => {
               setWelcomeDismissed(true);
-              try {
-                localStorage.setItem("codev.agent.welcomeDismissed", "1");
-              } catch {
-                /* optional */
-              }
+              writeString(STORAGE_KEYS.agentWelcomeDismissed, "1");
             }}
           >
             知道了
@@ -932,7 +885,7 @@ export function AgentPane({
                 aria-label="调整会话侧栏宽度"
                 onDoubleClick={() => {
                   setSidebarWidth(236);
-                  localStorage.setItem("codev.agent.sidebar.width", "236");
+                  writeString(STORAGE_KEYS.agentSidebarWidth, "236");
                 }}
                 onPointerDown={(event) => {
                   event.preventDefault();
@@ -969,6 +922,8 @@ export function AgentPane({
                 onAdd={() => void addDirectory().catch(report)}
                 onSelect={mobile ? () => setSidebar(false) : undefined}
                 onViewportHover={state.slots.length > 1 ? setHover : undefined}
+                workspaceRoots={workspaceRoots}
+                onAddWorkspaceRoot={!mobile ? onAddWorkspaceRoot : undefined}
               />
             </div>
           </>

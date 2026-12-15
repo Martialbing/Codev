@@ -1,13 +1,17 @@
+import { useOverlayLock } from "@/shared/overlay-lock";
+import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { Cancel01Icon } from "@hugeicons/core-free-icons";
-import { useEffect, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { ImageViewport } from "./ImageViewport";
 import {
   closeImageLightbox,
   getImageLightbox,
   subscribeImageLightbox,
 } from "./imageLightboxStore";
+
+const ImageViewport = lazy(() =>
+  import("./ImageViewport").then((m) => ({ default: m.ImageViewport })),
+);
 
 function useImageLightboxState() {
   return useSyncExternalStore(
@@ -20,6 +24,7 @@ function useImageLightboxState() {
 /** 全屏图片阅读：与主界面共用滚轮定点缩放和拖动平移。 */
 export function ImageLightbox() {
   const item = useImageLightboxState();
+  useOverlayLock(!!item, "image-lightbox");
 
   useEffect(() => {
     if (!item) return;
@@ -50,7 +55,9 @@ export function ImageLightbox() {
       >
         <HugeiconsIcon icon={Cancel01Icon} size={16} />
       </button>
-      <ImageViewport src={item.src} alt={item.alt} onBackgroundClick={closeImageLightbox} />
+      <Suspense fallback={null}>
+        <ImageViewport src={item.src} alt={item.alt} onBackgroundClick={closeImageLightbox} />
+      </Suspense>
     </div>
   );
   return createPortal(overlay, document.body);

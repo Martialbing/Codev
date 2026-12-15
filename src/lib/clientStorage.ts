@@ -6,12 +6,15 @@
 
 export const STORAGE_KEYS = {
   agentSelected: "codev.agent.selected",
+  agentSlots: "codev.agent.slots",
   agentDrafts: "codev.agent.drafts",
-  agentTemporarySessions: "codev.agent.temporarySessions",
   agentWorkspaceOrder: "codev.agent.workspaceOrder",
+  workspaceProjectOrganization: "codev.workspace.projectOrganization",
   agentSessionOrder: "codev.agent.sessionOrder",
   agentSessionManualOrder: "codev.agent.sessionManualOrder",
   agentProjectOrganization: "codev.agent.projectOrganization",
+  agentProjectColorSync: "codev.agent.projectColorSync",
+  agentProjectHarnesses: "codev.agent.projectHarnesses",
   agentSidebarWidth: "codev.agent.sidebar.width",
   agentWelcomeDismissed: "codev.agent.welcomeDismissed",
   agentNotify: "codev.agent.notify",
@@ -19,6 +22,13 @@ export const STORAGE_KEYS = {
   agentTaskbarBadge: "codev.agent.taskbarBadge",
   agentDeviceToken: "codev.agent.deviceToken",
   agentPromptHistoryPrefix: "codev.agent.prompts:",
+  commandPaletteMru: "codev-palette-mru",
+  themeFastMode: "codev-ui-theme-shadow",
+  themeFastId: "codev-ui-theme-id-shadow",
+  settingsFastBgKind: "codev-ui-bg-kind-shadow",
+  settingsFastBgImageId: "codev-ui-bg-image-shadow",
+  webRecentUrls: "codev.web.recentUrls.v1",
+  updaterDismissedVersion: "codev.updater.dismissedVersion",
 } as const;
 
 export function readString(key: string, fallback = ""): string {

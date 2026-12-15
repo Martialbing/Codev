@@ -9,8 +9,8 @@ import {
 } from "@/components/ui/command";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useT } from "@/lib/i18n";
-import { fileIconUrl } from "@/modules/explorer/lib/iconResolver";
-import { usePreferencesStore } from "@/modules/settings/preferences";
+import { fileIconUrl, useFileIconsReady } from "@/shared/file-icons";
+import { usePreferencesStore } from "@/modules/settings";
 import {
   getBindingTokens,
   SHORTCUTS,
@@ -18,13 +18,11 @@ import {
   type ShortcutId,
 } from "@/modules/shortcuts";
 import { listBuiltinThemes, useTheme } from "@/modules/theme";
-import {
-  AlertCircleIcon,
-  ArrowTurnBackwardIcon,
-  CommandIcon,
-  Tick02Icon,
-  TerminalIcon,
-} from "@hugeicons/core-free-icons";
+import AlertCircleIcon from "@hugeicons/core-free-icons/AlertCircleIcon";
+import ArrowTurnBackwardIcon from "@hugeicons/core-free-icons/ArrowTurnBackwardIcon";
+import CommandIcon from "@hugeicons/core-free-icons/CommandIcon";
+import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
+import TerminalIcon from "@hugeicons/core-free-icons/TerminalIcon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { COMMAND_GROUPS } from "./commands";
@@ -61,6 +59,7 @@ export function CommandPalette({
   insertCommand,
 }: Props) {
   const t = useT();
+  const iconsReady = useFileIconsReady();
   const [query, setQuery] = useState("");
   const [value, setValue] = useState("");
   const [page, setPage] = useState<"root" | "themes">("root");
@@ -318,7 +317,7 @@ export function CommandPalette({
                         className="text-[12.5px]"
                       >
                         <img
-                          src={fileIconUrl(basename(hit.rel))}
+                          src={fileIconUrl(basename(hit.rel), iconsReady)}
                           alt=""
                           className="size-4 shrink-0"
                         />

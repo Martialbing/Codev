@@ -7,13 +7,11 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
-import {
-  Cancel01Icon,
-  Folder01Icon,
-  Search01Icon,
-} from "@hugeicons/core-free-icons";
+import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
+import Folder01Icon from "@hugeicons/core-free-icons/Folder01Icon";
+import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel, fsSearchCancel, fsSearchQuery } from "@/shared/ipc";
 import { currentWorkspaceEnv } from "@/modules/workspace";
 import {
   Fragment,
@@ -23,13 +21,13 @@ import {
   useRef,
   useState,
 } from "react";
-import { fileIconUrl } from "./lib/iconResolver";
+import { fileIconUrl, useFileIconsReady } from "@/shared/file-icons";
 import {
   openInDefaultApp,
   shouldOpenExternally,
-} from "@/modules/reader/defaultApp";
+} from "@/modules/reader";
 import { copyToClipboard, revealInFinder } from "./lib/contextActions";
-import { COMPACT_CONTENT, COMPACT_ITEM } from "./lib/menuItemClass";
+import { COMPACT_CONTENT, COMPACT_ITEM } from "@/shared/ui-primitives";
 import { cn } from "@/lib/utils";
 import { useT } from "@/lib/i18n";
 
@@ -148,6 +146,7 @@ export const ExplorerSearch = forwardRef<ExplorerSearchHandle, Props>(
     ref,
   ) {
     const t = useT();
+    const iconsReady = useFileIconsReady();
     const [query, setQuery] = useState("");
     const [results, setResults] = useState<SearchHit[]>([]);
     const [selectedIndex, setSelectedIndex] = useState(0);
@@ -202,7 +201,7 @@ export const ExplorerSearch = forwardRef<ExplorerSearchHandle, Props>(
           onBatch.onmessage = (hits) => {
             if (alive) setResults((current) => [...current, ...hits]);
           };
-          const res = await invoke<SearchResult>("fs_search_query", {
+          const res = await fsSearchQuery<SearchResult, SearchHit>({
             requestId,
             root: rootPath,
             query: q,
@@ -228,8 +227,7 @@ export const ExplorerSearch = forwardRef<ExplorerSearchHandle, Props>(
       return () => {
         alive = false;
         clearTimeout(handle);
-        if (started)
-          void invoke("fs_search_cancel", { requestId }).catch(() => {});
+        if (started) void fsSearchCancel(requestId).catch(() => {});
       };
     }, [query, retryToken, rootPath]);
 
@@ -438,7 +436,9 @@ export const ExplorerSearch = forwardRef<ExplorerSearchHandle, Props>(
                 </div>
               ) : (
                 visible.map((hit, index) => {
-                  const url = hit.is_dir ? null : fileIconUrl(hit.name);
+                  const url = hit.is_dir
+                    ? null
+                    : fileIconUrl(hit.name, iconsReady);
                   const isSelected = selectedPaths.includes(hit.path);
                   const isActive = index === selectedIndex;
                   const menuPaths = isSelected ? selectedPaths : [hit.path];

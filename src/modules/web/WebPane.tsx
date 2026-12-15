@@ -3,17 +3,15 @@ import { Input } from "@/components/ui/input";
 import { openExternalUrl } from "@/lib/external-link";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import {
-  Alert02Icon,
-  ArrowLeft01Icon,
-  ArrowRight01Icon,
-  Cancel01Icon,
-  Globe02Icon,
-  LinkSquare02Icon,
-  RefreshIcon,
-} from "@hugeicons/core-free-icons";
+import Alert02Icon from "@hugeicons/core-free-icons/Alert02Icon";
+import ArrowLeft01Icon from "@hugeicons/core-free-icons/ArrowLeft01Icon";
+import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
+import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
+import Globe02Icon from "@hugeicons/core-free-icons/Globe02Icon";
+import LinkSquare02Icon from "@hugeicons/core-free-icons/LinkSquare02Icon";
+import RefreshIcon from "@hugeicons/core-free-icons/RefreshIcon";
+import { webProbeUrl } from "@/shared/ipc";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   useCallback,
@@ -31,7 +29,7 @@ import {
   reloadChildWebview,
   syncChildWebview,
 } from "./childWebview";
-import { normalizeWebUrl } from "./url";
+import { normalizeWebUrl } from "@/shared/web-url";
 import { useWebOverlayBlocked } from "./useWebOverlayBlocked";
 
 export type WebProbeResult = {
@@ -105,6 +103,8 @@ export function WebPane({ tabId, url, active = true, onNavigate }: Props) {
   const [probe, setProbe] = useState<WebProbeResult | null>(null);
   const [dismissedNotice, setDismissedNotice] = useState(false);
   const [forceVisible, setForceVisible] = useState(false);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+  const [syncNonce, setSyncNonce] = useState(0);
   const [blockedJump, setBlockedJump] = useState<{
     url: string;
     reason: string;
@@ -174,16 +174,21 @@ export function WebPane({ tabId, url, active = true, onNavigate }: Props) {
     if (!nativeChildMode) return;
 
     let rafId: number | null = null;
+    let pendingForce = false;
+    let cancelled = false;
+    let unlistenRestored: (() => void) | null = null;
 
     const pushSync = (force = false) => {
       rafId = null;
+      const shouldForce = force || pendingForce;
+      pendingForce = false;
       const bounds = effectivelyVisible
         ? measureElementInWindow(viewportRef.current)
         : null;
       const canShow = effectivelyVisible && bounds !== null;
       const prev = lastSyncRef.current;
       if (
-        !force &&
+        !shouldForce &&
         prev &&
         prev.visible === canShow &&
         (!canShow || boundsEqual(prev.bounds, bounds))
@@ -202,8 +207,9 @@ export function WebPane({ tabId, url, active = true, onNavigate }: Props) {
     };
 
     const scheduleSync = (force = false) => {
+      if (force) pendingForce = true;
       if (rafId !== null) window.cancelAnimationFrame(rafId);
-      rafId = window.requestAnimationFrame(() => pushSync(force));
+      rafId = window.requestAnimationFrame(() => pushSync(pendingForce));
     };
 
     pushSync(true);
@@ -212,21 +218,37 @@ export function WebPane({ tabId, url, active = true, onNavigate }: Props) {
     const ro = el ? new ResizeObserver(() => scheduleSync()) : null;
     if (el && ro) ro.observe(el);
 
-    const onWindowSync = () => scheduleSync();
-    window.addEventListener("resize", onWindowSync);
-    window.addEventListener("scroll", onWindowSync, true);
-    window.addEventListener("focus", onWindowSync);
-    document.addEventListener("visibilitychange", onWindowSync);
+    const onLayoutSync = () => scheduleSync(false);
+    // 窗口切屏 / Alt+Tab 切回或从最小化恢复后必须绕过 lastSyncRef 缓存强制同步一次，
+    // 防止 Rust 侧最小化 hide() 或主 WebView 重排导致原生子 WebView 停留在隐藏态。
+    const onRestoreSync = () => {
+      if (!document.hidden) scheduleSync(true);
+    };
+    window.addEventListener("resize", onLayoutSync);
+    window.addEventListener("scroll", onLayoutSync, true);
+    window.addEventListener("focus", onRestoreSync);
+    document.addEventListener("visibilitychange", onRestoreSync);
+
+    void listen("codev:main-window-restored", () => {
+      if (!cancelled) scheduleSync(true);
+    })
+      .then((unlisten) => {
+        if (cancelled) unlisten();
+        else unlistenRestored = unlisten;
+      })
+      .catch(() => {});
 
     return () => {
+      cancelled = true;
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       ro?.disconnect();
-      window.removeEventListener("resize", onWindowSync);
-      window.removeEventListener("scroll", onWindowSync, true);
-      window.removeEventListener("focus", onWindowSync);
-      document.removeEventListener("visibilitychange", onWindowSync);
+      unlistenRestored?.();
+      window.removeEventListener("resize", onLayoutSync);
+      window.removeEventListener("scroll", onLayoutSync, true);
+      window.removeEventListener("focus", onRestoreSync);
+      document.removeEventListener("visibilitychange", onRestoreSync);
     };
-  }, [effectivelyVisible, nativeChildMode, tabId]);
+  }, [effectivelyVisible, nativeChildMode, syncNonce, tabId]);
 
   // 组件卸载时（比如切换 dockSide 导致重建）仅隐藏，真实关闭由 App 层统一清理。
   useEffect(() => {
@@ -292,6 +314,7 @@ export function WebPane({ tabId, url, active = true, onNavigate }: Props) {
             loadingTimeoutRef.current = null;
           }
           setLoading(false);
+          setHasLoadedOnce(true);
           if (nextUrl) commitLoadedUrl(nextUrl);
         },
       );
@@ -321,7 +344,7 @@ export function WebPane({ tabId, url, active = true, onNavigate }: Props) {
         if (!signal.cancelled) setLoading(false);
       }, 12000);
 
-      void invoke<WebProbeResult>("web_probe_url", { url: targetUrl })
+      void webProbeUrl<WebProbeResult>(targetUrl)
         .then((result) => {
           if (!signal.cancelled) setProbe(result);
         })
@@ -363,7 +386,7 @@ export function WebPane({ tabId, url, active = true, onNavigate }: Props) {
       (event) => {
         const failedUrl = event.payload?.url;
         if (!failedUrl || cancelled) return;
-        void invoke<WebProbeResult>("web_probe_url", { url: failedUrl })
+        void webProbeUrl<WebProbeResult>(failedUrl)
           .then((result) => {
             if (cancelled || !result.frameBlocked) return;
             setBlockedJump({
@@ -633,12 +656,14 @@ export function WebPane({ tabId, url, active = true, onNavigate }: Props) {
             <div className="text-xs font-medium text-foreground/80">
               {overlayBlocked
                 ? t("Web view paused while menu or dialog is open")
-                : t("Loading embedded web view...")}
+                : hasLoadedOnce && !loading
+                  ? "内嵌网页视图正在恢复显示"
+                  : t("Loading embedded web view...")}
             </div>
             <div className="max-w-sm truncate font-mono text-[11px] text-muted-foreground">
               {overlayBlocked ? t("Restore automatically when closed") : url}
             </div>
-            {overlayBlocked && (
+            {overlayBlocked ? (
               <Button
                 type="button"
                 variant="outline"
@@ -648,7 +673,17 @@ export function WebPane({ tabId, url, active = true, onNavigate }: Props) {
               >
                 {t("Force show web view")}
               </Button>
-            )}
+            ) : hasLoadedOnce && !loading ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setSyncNonce((n) => n + 1)}
+                className="mt-1 h-7 text-xs"
+              >
+                恢复显示视图
+              </Button>
+            ) : null}
           </div>
         ) : (
           <>

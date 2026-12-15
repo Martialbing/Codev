@@ -1,8 +1,11 @@
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { useOverlayLock } from "@/shared/overlay-lock";
 import { useVcsStore } from "@/modules/vcs/store";
-import { Cancel01Icon, CheckmarkCircle02Icon, Alert02Icon } from "@hugeicons/core-free-icons";
+import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
+import CheckmarkCircle02Icon from "@hugeicons/core-free-icons/CheckmarkCircle02Icon";
+import Alert02Icon from "@hugeicons/core-free-icons/Alert02Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
@@ -25,6 +28,8 @@ export function VcsDoctorModal({
   const [userName, setUserName] = useState("");
   const [userEmail, setUserEmail] = useState("");
   const [saving, setSaving] = useState(false);
+
+  useOverlayLock(open, "vcs-doctor-modal");
 
   useEffect(() => {
     if (!open) return;
@@ -57,7 +62,12 @@ export function VcsDoctorModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]">
+    <div
+      role="dialog"
+      aria-modal="true"
+      data-web-overlay="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+    >
       <div className="flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-lg border border-border bg-card shadow-2xl">
         <header className="flex h-11 shrink-0 items-center justify-between border-b border-border/70 px-4">
           <div className="flex items-center gap-2">

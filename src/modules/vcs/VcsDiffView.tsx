@@ -1,13 +1,13 @@
-import { EditorPane } from "@/modules/editor/EditorPane";
-import { HtmlPreviewPane } from "@/modules/html/HtmlPreviewPane";
-import { MarkdownPreviewPane } from "@/modules/markdown/MarkdownPreviewPane";
+import { EditorPane } from "@/modules/editor";
+import { HtmlPreviewPane } from "@/modules/html";
+import { MarkdownPreviewPane } from "@/modules/markdown";
 import { isHtmlPath, isMarkdownPath } from "@/lib/utils";
-import { usePreferencesStore } from "@/modules/settings/preferences";
+import { usePreferencesStore } from "@/modules/settings";
 import { Button } from "@/components/ui/button";
 import { currentWorkspaceEnv } from "@/modules/workspace";
-import { invoke } from "@tauri-apps/api/core";
-import { buildSharedExtensions } from "@/modules/editor/lib/extensions";
-import { useEditorThemeExt } from "@/modules/editor/lib/useEditorThemeExt";
+import { fsStat } from "@/shared/ipc";
+import { buildSharedExtensions } from "@/modules/editor";
+import { useEditorThemeExt } from "@/modules/editor";
 import { mergeConflictAcceptBoth, parseUnifiedHunks } from "@/modules/vcs/hunks";
 import { useVcsStore } from "@/modules/vcs/store";
 import type { VcsConflictVersions, VcsDiffPayload } from "@/modules/vcs/types";
@@ -158,7 +158,7 @@ export function VcsDiffView({
   const [availablePath, setAvailablePath] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
-    void invoke<{ kind: string }>("fs_stat", { path: filePath, workspace: currentWorkspaceEnv() })
+    void fsStat({ path: filePath, workspace: currentWorkspaceEnv() })
       .then(stat => { if (active) setAvailablePath(stat.kind === "file" ? filePath : null); })
       .catch(() => { if (active) setAvailablePath(null); });
     return () => { active = false; };

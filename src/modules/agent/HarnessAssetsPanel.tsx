@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { Refresh01Icon } from "@hugeicons/core-free-icons";
+import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Button } from "@/components/ui/button";
-import { SettingCard, SettingNote, SettingRow, SettingSectionHeader } from "./SettingPrimitives";
+import { SettingCard, SettingNote, SettingRow, SettingSectionHeader } from "@/shared/ui-primitives";
 import { useAgentStore } from "./store";
 
 type Asset = { name: string; path: string; source: string; status?: string | null };

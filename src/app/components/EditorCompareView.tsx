@@ -4,17 +4,17 @@ import {
   ResizablePanelGroup,
 } from "@/components/ui/resizable";
 import { cn } from "@/lib/utils";
-import { EditorStack, type EditorPaneHandle } from "@/modules/editor";
+import { EditorStack, type EditorPaneHandle, ReaderContextMenu } from "@/modules/editor";
 import { MarkdownStack } from "@/modules/markdown";
 import { HtmlStack } from "@/modules/html";
 import { WebStack } from "@/modules/web";
-import { VcsDiffView } from "@/modules/vcs/VcsDiffView";
-import { VcsHistoryView } from "@/modules/vcs/VcsHistoryView";
-import type { OpenVcsDiffInput } from "@/modules/vcs/VcsPanel";
-import { ReaderContextMenu } from "@/modules/editor/ReaderContextMenu";
-import { TabBar } from "@/modules/tabs";
-import type { Tab } from "@/modules/tabs";
-import { useCallback, useRef } from "react";
+import { type OpenVcsDiffInput, VcsDiffView, VcsHistoryView } from "@/modules/vcs";
+import {
+  getTabSurfaceFlags,
+  TabBar,
+  type Tab,
+} from "@/modules/tabs";
+import { Suspense, useCallback, useRef } from "react";
 
 type EditorGroupId = "primary" | "secondary";
 
@@ -75,17 +75,14 @@ function EditorGroup({
   onOpenGitDiff,
 }: EditorGroupProps) {
   const activeTab = tabs.find((tab) => tab.id === activeId);
-  const showEditorStack =
-    activeTab?.kind === "editor" ||
-    ((activeTab?.kind === "markdown" || activeTab?.kind === "html") &&
-      activeTab.viewMode === "raw");
-  const showMarkdownStack =
-    activeTab?.kind === "markdown" && activeTab.viewMode === "rendered";
-  const showHtmlStack =
-    activeTab?.kind === "html" && activeTab.viewMode === "rendered";
-  const showWebStack = activeTab?.kind === "web";
-  const showGitDiff = activeTab?.kind === "git-diff";
-  const showGitHistory = activeTab?.kind === "git-history";
+  const {
+    editorStack: showEditorStack,
+    markdownStack: showMarkdownStack,
+    htmlStack: showHtmlStack,
+    webStack: showWebStack,
+    gitDiff: showGitDiff,
+    gitHistory: showGitHistory,
+  } = getTabSurfaceFlags(activeTab);
   const htmlHandles = useRef(new Map<number, EditorPaneHandle>());
   const registerGroupHandle = useCallback(
     (
@@ -208,24 +205,28 @@ function EditorGroup({
           </div>
           {showGitHistory && activeTab?.kind === "git-history" && (
             <div className="absolute inset-0">
-              <VcsHistoryView
-                repoRoot={activeTab.repoRoot}
-                initialCommits={activeTab.commits}
-                onOpenDiff={onOpenGitDiff}
-              />
+              <Suspense fallback={null}>
+                <VcsHistoryView
+                  repoRoot={activeTab.repoRoot}
+                  initialCommits={activeTab.commits}
+                  onOpenDiff={onOpenGitDiff}
+                />
+              </Suspense>
             </div>
           )}
           {showGitDiff && activeTab?.kind === "git-diff" && (
             <div className="absolute inset-0">
-              <VcsDiffView
-                key={activeTab.id}
-                repoRoot={activeTab.repoRoot}
-                path={activeTab.path}
-                diff={activeTab.diff}
-                staged={activeTab.staged}
-                conflict={activeTab.conflict}
-                commitHash={activeTab.commitHash}
-              />
+              <Suspense fallback={null}>
+                <VcsDiffView
+                  key={activeTab.id}
+                  repoRoot={activeTab.repoRoot}
+                  path={activeTab.path}
+                  diff={activeTab.diff}
+                  staged={activeTab.staged}
+                  conflict={activeTab.conflict}
+                  commitHash={activeTab.commitHash}
+                />
+              </Suspense>
             </div>
           )}
         </div>

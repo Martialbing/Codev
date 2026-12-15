@@ -5,7 +5,8 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { ArrowDown01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
+import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
+import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
 import { HarnessIcon } from "./HarnessIcon";
 import { isChatWorkspace, type SessionSummary, type Workspace } from "./types";
 
@@ -17,7 +18,6 @@ export function ArchivedSessionsSection({
   archivedRows,
   workspaces,
   selected,
-  mobile,
   onChoose,
   onRestore,
   onDelete,
@@ -29,7 +29,6 @@ export function ArchivedSessionsSection({
   archivedRows: SessionSummary[];
   workspaces: Workspace[];
   selected: string | null;
-  mobile: boolean;
   onChoose: (session: SessionSummary) => void;
   onRestore: (sessionId: string) => void;
   onDelete: (sessionId: string) => void;
@@ -88,20 +87,18 @@ export function ArchivedSessionsSection({
                     <ContextMenuItem onSelect={() => onRestore(session.id)}>
                       恢复线程
                     </ContextMenuItem>
-                    {!mobile && (
-                      <ContextMenuItem
-                        className="text-destructive"
-                        onSelect={() => {
-                          if (
-                            window.confirm(`确认永久删除「${session.title}」？`)
-                          ) {
-                            onDelete(session.id);
-                          }
-                        }}
-                      >
-                        删除线程
-                      </ContextMenuItem>
-                    )}
+                    <ContextMenuItem
+                      className="text-destructive"
+                      onSelect={() => {
+                        if (
+                          window.confirm(`确认永久删除「${session.title}」？`)
+                        ) {
+                          onDelete(session.id);
+                        }
+                      }}
+                    >
+                      删除线程
+                    </ContextMenuItem>
                   </ContextMenuContent>
                 </ContextMenu>
               );

@@ -2,7 +2,7 @@ pub mod modules;
 #[cfg(target_os = "windows")]
 mod window_material;
 
-use modules::{agent_host, app_db, fs, github, history, pty, voice, web, workspace};
+use modules::{agent_host, app_db, fs, github, history, pty, updater, voice, web, workspace};
 use std::collections::HashMap;
 use std::path::PathBuf;
 #[cfg(target_os = "windows")]
@@ -143,83 +143,98 @@ fn keep_main_webview_on_minimize(
         let _ = restore_collapsed_main_window(main, size, true);
     }
     let window = main.clone();
-    main.on_window_event(move |event| match event {
-        tauri::WindowEvent::Resized(size) => {
-            let minimized = window.is_minimized().unwrap_or(false);
-            let too_small = main_window_below_min_size(&window, *size);
-            log::info!(
-                "[Codev] main webview resize {}x{} scale={:.2} minimized={minimized} skip={}",
-                size.width,
-                size.height,
-                window.scale_factor().unwrap_or(1.0),
-                minimized || too_small
-            );
-            if minimized {
-                for (child_label, child_webview) in window.app_handle().webviews() {
-                    if child_label.starts_with("web-child-") {
-                        let _ = child_webview.hide();
+    main.on_window_event(move |event| {
+        let restore_web_children = |emit_event: bool| {
+            let app_handle = window.app_handle();
+            app_handle
+                .state::<web::WebChildState>()
+                .restore_visible_children(app_handle);
+            if emit_event {
+                let _ = app_handle.emit_to("main", "codev:main-window-restored", ());
+            }
+        };
+        match event {
+            tauri::WindowEvent::Resized(size) => {
+                let minimized = window.is_minimized().unwrap_or(false);
+                let too_small = main_window_below_min_size(&window, *size);
+                log::info!(
+                    "[Codev] main webview resize {}x{} scale={:.2} minimized={minimized} skip={}",
+                    size.width,
+                    size.height,
+                    window.scale_factor().unwrap_or(1.0),
+                    minimized || too_small
+                );
+                if minimized {
+                    for (child_label, child_webview) in window.app_handle().webviews() {
+                        if child_label.starts_with("web-child-") {
+                            let _ = child_webview.hide();
+                        }
+                    }
+                    return;
+                }
+                if too_small {
+                    let _ = restore_collapsed_main_window(&window, *size, false);
+                    return;
+                }
+                let _ = webview.set_bounds(tauri::Rect {
+                    position: tauri::PhysicalPosition::new(0, 0).into(),
+                    size: (*size).into(),
+                });
+                restore_web_children(true);
+            }
+            tauri::WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                new_inner_size,
+                ..
+            } => {
+                let minimized = window.is_minimized().unwrap_or(false);
+                let too_small = main_window_below_min_size(&window, *new_inner_size);
+                log::info!(
+                    "[Codev] main webview scale changed {}x{} scale={:.2} minimized={minimized} skip={}",
+                    new_inner_size.width,
+                    new_inner_size.height,
+                    scale_factor,
+                    minimized || too_small
+                );
+                if minimized || too_small {
+                    return;
+                }
+                let _ = webview.set_bounds(tauri::Rect {
+                    position: tauri::PhysicalPosition::new(0, 0).into(),
+                    size: (*new_inner_size).into(),
+                });
+                restore_web_children(true);
+            }
+            tauri::WindowEvent::Moved(_) => {
+                if window.is_minimized().unwrap_or(false) {
+                    return;
+                }
+                if let Ok(size) = window.inner_size() {
+                    if !main_window_below_min_size(&window, size) {
+                        let _ = webview.set_bounds(tauri::Rect {
+                            position: tauri::PhysicalPosition::new(0, 0).into(),
+                            size: size.into(),
+                        });
+                        restore_web_children(false);
                     }
                 }
-                return;
             }
-            if too_small {
-                let _ = restore_collapsed_main_window(&window, *size, false);
-                return;
-            }
-            let _ = webview.set_bounds(tauri::Rect {
-                position: tauri::PhysicalPosition::new(0, 0).into(),
-                size: (*size).into(),
-            });
-        }
-        tauri::WindowEvent::ScaleFactorChanged {
-            scale_factor,
-            new_inner_size,
-            ..
-        } => {
-            let minimized = window.is_minimized().unwrap_or(false);
-            let too_small = main_window_below_min_size(&window, *new_inner_size);
-            log::info!(
-                "[Codev] main webview scale changed {}x{} scale={:.2} minimized={minimized} skip={}",
-                new_inner_size.width,
-                new_inner_size.height,
-                scale_factor,
-                minimized || too_small
-            );
-            if minimized || too_small {
-                return;
-            }
-            let _ = webview.set_bounds(tauri::Rect {
-                position: tauri::PhysicalPosition::new(0, 0).into(),
-                size: (*new_inner_size).into(),
-            });
-        }
-        tauri::WindowEvent::Moved(_) => {
-            if window.is_minimized().unwrap_or(false) {
-                return;
-            }
-            if let Ok(size) = window.inner_size() {
-                if !main_window_below_min_size(&window, size) {
-                    let _ = webview.set_bounds(tauri::Rect {
-                        position: tauri::PhysicalPosition::new(0, 0).into(),
-                        size: size.into(),
-                    });
+            tauri::WindowEvent::Focused(true) => {
+                if window.is_minimized().unwrap_or(false) {
+                    return;
+                }
+                if let Ok(size) = window.inner_size() {
+                    if !restore_collapsed_main_window(&window, size, false) {
+                        let _ = webview.set_bounds(tauri::Rect {
+                            position: tauri::PhysicalPosition::new(0, 0).into(),
+                            size: size.into(),
+                        });
+                        restore_web_children(true);
+                    }
                 }
             }
+            _ => {}
         }
-        tauri::WindowEvent::Focused(true) => {
-            if window.is_minimized().unwrap_or(false) {
-                return;
-            }
-            if let Ok(size) = window.inner_size() {
-                if !restore_collapsed_main_window(&window, size, false) {
-                    let _ = webview.set_bounds(tauri::Rect {
-                        position: tauri::PhysicalPosition::new(0, 0).into(),
-                        size: size.into(),
-                    });
-                }
-            }
-        }
-        _ => {}
     });
 }
 
@@ -544,10 +559,20 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
-fn quit_app(app: &tauri::AppHandle) {
+pub(crate) fn shutdown_app_states(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<agent_host::AgentHostState>() {
         state.shutdown();
     }
+    if let Some(state) = app.try_state::<pty::PtyState>() {
+        state.shutdown();
+    }
+    if let Some(state) = app.try_state::<fs::watch::FsWatchState>() {
+        state.shutdown();
+    }
+}
+
+fn quit_app(app: &tauri::AppHandle) {
+    shutdown_app_states(app);
     app.exit(0);
 }
 
@@ -590,13 +615,22 @@ fn install_tray(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>
 
 /// Apply material only to the invoking application window.
 #[tauri::command]
-fn set_window_material(window: tauri::WebviewWindow, glass: bool, dark: bool) -> Result<bool, String> {
+fn set_window_material(
+    window: tauri::WebviewWindow,
+    glass: bool,
+    dark: bool,
+    follow_system: Option<bool>,
+) -> Result<bool, String> {
+    let follow_system = follow_system.unwrap_or(false);
     #[cfg(target_os = "windows")]
     {
-        window_material::apply(&window, glass, dark)
+        window_material::apply(&window, glass, dark, follow_system)
     }
     #[cfg(not(target_os = "windows"))]
-    { let _ = (window, glass, dark); Ok(false) }
+    {
+        let _ = (window, glass, dark, follow_system);
+        Ok(false)
+    }
 }
 
 /// 打开并居中单页面设置窗口。
@@ -711,6 +745,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .setup(move |_app| {
+            updater::cleanup_startup_artifacts();
             if let Ok(dir) = _app.path().app_data_dir() {
                 let _ = _app.state::<app_db::AppDbState>().init_dir(&dir);
             }
@@ -737,6 +772,7 @@ pub fn run() {
         .manage(history::HistoryState::default())
         .manage(app_db::AppDbState::default())
         .manage(agent_host::AgentHostState::default())
+        .manage(updater::UpdaterState::default())
         .manage(voice::VoiceState::default())
         .manage(web::WebChildState::default())
         .manage(fs::grep::ContentSearchState::default())
@@ -819,7 +855,6 @@ pub fn run() {
             app_db::app_db_ui_load_all,
             app_db::app_db_ui_set,
             agent_host::agent_host_bootstrap,
-            agent_host::pi_rust_open_login,
             agent_host::codev_install_stamp,
             voice::voice_config_list,
             voice::voice_config_read_secret,
@@ -828,6 +863,11 @@ pub fn run() {
             voice::voice_asr_start,
             voice::voice_tts_start,
             github::github_latest_release,
+            updater::updater_get_state,
+            updater::updater_check,
+            updater::updater_download,
+            updater::updater_cancel_download,
+            updater::updater_install_and_restart,
             web::web_probe_url,
             web::web_child_sync,
             web::web_child_navigate,
@@ -865,9 +905,7 @@ pub fn run() {
                     queue_open_target(_app, target);
                 }
                 tauri::RunEvent::Exit => {
-                    if let Some(state) = _app.try_state::<agent_host::AgentHostState>() {
-                        state.shutdown();
-                    }
+                    shutdown_app_states(_app);
                 }
                 _ => {}
             }

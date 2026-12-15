@@ -1,10 +1,14 @@
 import { cn } from "@/lib/utils";
-import { ArrowRight01Icon } from "@hugeicons/core-free-icons";
+import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { memo } from "react";
 import { InlineInput } from "./InlineInput";
-import { fileIconUrl, folderIconUrl } from "./lib/iconResolver";
-import type { FileVcsIndicator, VcsBadgeTone } from "@/modules/vcs/store";
+import {
+  fileIconUrl,
+  folderIconUrl,
+  useFileIconsReady,
+} from "@/shared/file-icons";
+import type { FileVcsIndicator, VcsBadgeTone } from "@/modules/vcs";
 
 const TREE_BASE_INDENT = 12;
 const TREE_DEPTH_INDENT = 12;
@@ -68,7 +72,10 @@ function EntryRowImpl(props: EntryRowProps) {
     onSelectPath,
   } = props;
 
-  const iconUrl = isDir ? folderIconUrl(name, isExpanded) : fileIconUrl(name);
+  const iconsReady = useFileIconsReady();
+  const iconUrl = isDir
+    ? folderIconUrl(name, isExpanded, undefined, iconsReady)
+    : fileIconUrl(name, iconsReady);
   const paddingLeft = TREE_BASE_INDENT + depth * TREE_DEPTH_INDENT;
 
   if (isRenaming) {
@@ -185,6 +192,7 @@ export function PendingRow({
   onCommit,
   onCancel,
 }: PendingRowProps) {
+  const iconsReady = useFileIconsReady();
   return (
     <div
       className="flex h-6 w-full min-w-0 items-center gap-2 px-1.5 text-[13px]"
@@ -195,7 +203,9 @@ export function PendingRow({
       <span className="size-3.5 shrink-0" />
       <img
         src={
-          kind === "dir" ? folderIconUrl("", false) : fileIconUrl("untitled")
+          kind === "dir"
+            ? folderIconUrl("", false, undefined, iconsReady)
+            : fileIconUrl("untitled", iconsReady)
         }
         alt=""
         className="size-4 shrink-0 opacity-70"

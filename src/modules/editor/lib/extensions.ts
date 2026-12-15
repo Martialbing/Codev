@@ -15,7 +15,10 @@ import {
   ViewPlugin,
 } from "@codemirror/view";
 import { chromeTheme } from "./chromeTheme";
-import { findLiteralMatches } from "./textSearch";
+import { registerCmViewFinder } from "./cmDomFinder";
+import { findLiteralMatches } from "@/shared/text-search";
+
+registerCmViewFinder((dom) => EditorView.findFromDOM(dom));
 
 // Compartments allow runtime reconfiguration without rebuilding state.
 export const languageCompartment = new Compartment();

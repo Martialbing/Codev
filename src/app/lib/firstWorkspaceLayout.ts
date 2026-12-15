@@ -1,10 +1,10 @@
 import { uiState } from "@/lib/uiState";
-import { FILE_TREE_ROOTS_KEY } from "@/modules/explorer/lib/rootCollapse";
 import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_WIDTH_STORAGE_KEY,
-} from "@/modules/sidebar/useSidebarPanel";
-import { TERMINAL_MIN_WIDTH } from "@/modules/terminal/lib/useTerminalPanelLayout";
+} from "@/modules/sidebar";
+import { TERMINAL_MIN_WIDTH } from "@/modules/terminal";
+import { FILE_TREE_ROOTS_KEY } from "@/shared/workspace-org";
 
 export const WELCOME_KEY = "codev.welcome.completed";
 export const WELCOME_STAMP_KEY = "codev.welcome.stamp";

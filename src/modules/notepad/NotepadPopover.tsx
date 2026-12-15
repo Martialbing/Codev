@@ -9,19 +9,16 @@ import {
   useRef,
   useState,
 } from "react";
-import { createPortal } from "react-dom";
-import {
-  ArrowDown01Icon,
-  ArrowRight01Icon,
-  Cancel01Icon,
-  CheckListIcon,
-  Delete02Icon,
-  DragDropVerticalIcon,
-  File01Icon,
-  HelpCircleIcon,
-  PlusSignIcon,
-  Search01Icon,
-} from "@hugeicons/core-free-icons";
+import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
+import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
+import BookOpen01Icon from "@hugeicons/core-free-icons/BookOpen01Icon";
+import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
+import CheckListIcon from "@hugeicons/core-free-icons/CheckListIcon";
+import Delete02Icon from "@hugeicons/core-free-icons/Delete02Icon";
+import DragDropVerticalIcon from "@hugeicons/core-free-icons/DragDropVerticalIcon";
+import HelpCircleIcon from "@hugeicons/core-free-icons/HelpCircleIcon";
+import PlusSignIcon from "@hugeicons/core-free-icons/PlusSignIcon";
+import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -31,7 +28,8 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { uiState } from "@/lib/uiState";
-import { copyToClipboard } from "@/modules/explorer/lib/contextActions";
+import { useOverlayLock } from "@/shared/overlay-lock";
+import { copyToClipboard } from "@/shared/ui-primitives";
 import {
   isActiveItem,
   isActiveProject,
@@ -94,6 +92,7 @@ function NoteInput({
   placeholder,
   inputRef,
   singleLine = false,
+  maxHeight,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -104,21 +103,19 @@ function NoteInput({
   placeholder?: string;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
   singleLine?: boolean;
+  maxHeight?: number;
 }) {
   const local = useRef<HTMLTextAreaElement>(null);
+  const maxBoxHeight = maxHeight ?? (singleLine ? NOTE_LINE : NOTE_MAX_INPUT);
   const setRef = (node: HTMLTextAreaElement | null) => {
     local.current = node;
     if (inputRef) inputRef.current = node;
   };
   useLayoutEffect(() => {
     if (local.current) {
-      growTextarea(
-        local.current,
-        NOTE_LINE,
-        singleLine ? NOTE_LINE : NOTE_MAX_INPUT,
-      );
+      growTextarea(local.current, NOTE_LINE, maxBoxHeight);
     }
-  }, [value, singleLine]);
+  }, [value, maxBoxHeight]);
   useLayoutEffect(() => {
     const node = local.current;
     if (!node) return;
@@ -126,11 +123,11 @@ function NoteInput({
     const observer = new ResizeObserver(() => {
       if (node.clientWidth === width) return;
       width = node.clientWidth;
-      growTextarea(node, NOTE_LINE, singleLine ? NOTE_LINE : NOTE_MAX_INPUT);
+      growTextarea(node, NOTE_LINE, maxBoxHeight);
     });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [singleLine]);
+  }, [maxBoxHeight]);
 
   const onPaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
     if (!onMultiPaste) return;
@@ -170,7 +167,7 @@ function NoteInput({
       rows={1}
       aria-label={placeholder ?? "待办内容"}
       placeholder={placeholder}
-      className="block h-[22px] min-h-[22px] w-full resize-none overflow-hidden bg-transparent p-0 text-[11.5px] leading-[22px] outline-none [overflow-wrap:anywhere] placeholder:text-muted-foreground/70"
+      className="reader-scrollbar block h-[22px] min-h-[22px] w-full resize-none overflow-hidden bg-transparent p-0 pr-1 text-[11.5px] leading-[22px] outline-none [overflow-wrap:anywhere] placeholder:text-muted-foreground/70"
       onChange={(event) => onChange(event.target.value)}
       onPaste={onPaste}
       onKeyDown={onKeyDown}
@@ -199,7 +196,6 @@ function NoteRow({
   const purgeItem = useNotePad((state) => state.purgeItem);
   const restoreItem = useNotePad((state) => state.restoreItem);
   const insertAfter = useNotePad((state) => state.insertAfter);
-  const insertManyAfter = useNotePad((state) => state.insertManyAfter);
   const input = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -279,20 +275,6 @@ function NoteRow({
               onEdit(insertAfter(item.id));
             }}
             onCancel={() => onFinishEdit(null)}
-            onMultiPaste={(entries) => {
-              const [first, ...rest] = entries;
-              if (!first) return;
-              if (!item.text.trim()) {
-                setItemText(item.id, first.text);
-                if (first.done && !item.done) toggleItem(item.id);
-                const lastId =
-                  rest.length > 0 ? insertManyAfter(item.id, rest) : item.id;
-                onEdit(lastId);
-              } else {
-                const lastId = insertManyAfter(item.id, entries);
-                onEdit(lastId);
-              }
-            }}
           />
         </div>
       ) : hasLongContent ? (
@@ -312,7 +294,7 @@ function NoteRow({
             side="left"
             align="start"
             sideOffset={8}
-            className="z-[45] max-h-64 max-w-80 overflow-auto rounded-md border border-border bg-popover px-2.5 py-2 text-popover-foreground shadow-lg"
+            className="reader-scrollbar z-[45] max-h-64 max-w-80 overflow-auto rounded-md border border-border bg-popover px-2.5 py-2 text-popover-foreground shadow-lg"
           >
             <NoteInlineMarkdown text={item.text} done={item.done} />
           </TooltipContent>
@@ -652,12 +634,85 @@ function resizePanel(origin: PanelBox, edge: Edge, dx: number, dy: number) {
   return clampPanel(next);
 }
 
+function countPendingNotes(projects: NoteProject[]): number {
+  let pending = 0;
+  for (const project of projects) {
+    if (!isActiveProject(project)) continue;
+    for (const item of project.items) {
+      if (isActiveItem(item) && !item.done) {
+        pending += 1;
+      }
+    }
+  }
+  return pending;
+}
+
+function MarkdownModeIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      className="size-3"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.65"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <rect x="2.5" y="4.5" width="19" height="15" rx="2.5" />
+      <path d="M6.5 15V9l3.25 3.5L13 9v6" />
+      <path d="M16.5 9v6" />
+      <path d="M14.5 13l2 2 2-2" />
+    </svg>
+  );
+}
+
+function NotepadTriggerIcon({ pending }: { pending: number }) {
+  return (
+    <>
+      <HugeiconsIcon icon={CheckListIcon} size={14} />
+      {pending > 0 && (
+        <span className="absolute -top-1 -right-1 min-w-3 rounded-sm bg-muted px-0.5 text-center text-[9px] leading-3 text-muted-foreground">
+          {pending > 99 ? "99+" : pending}
+        </span>
+      )}
+    </>
+  );
+}
+
+/** 顶栏收靠记事本按钮：网页展示期间替代悬浮气泡触发记事本面板。 */
+export function NotepadHeaderButton() {
+  const open = useNotePad((state) => state.panelOpen);
+  const togglePanelOpen = useNotePad((state) => state.togglePanelOpen);
+  const projects = useNotePad((state) => state.projects);
+  const pending = useMemo(() => countPendingNotes(projects), [projects]);
+
+  return (
+    <button
+      type="button"
+      data-no-drag
+      data-note-trigger="true"
+      aria-label="记事本"
+      title={
+        "记事本（已暂靠顶栏）\n网页展示期间自动收靠至此以防遮挡，切回文件后恢复悬浮。"
+      }
+      aria-expanded={open}
+      className="relative flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground aria-expanded:bg-accent aria-expanded:text-foreground"
+      onClick={togglePanelOpen}
+    >
+      <NotepadTriggerIcon pending={pending} />
+    </button>
+  );
+}
+
 export function NotepadPopover({
-  dockHost = null,
+  dockedToHeader = false,
 }: {
-  dockHost?: HTMLElement | null;
+  dockedToHeader?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const open = useNotePad((state) => state.panelOpen);
+  const setOpen = useNotePad((state) => state.setPanelOpen);
+  useOverlayLock(open, "notepad");
   const [viewMode, setViewMode] = useState<ViewMode>("todo");
   const [draft, setDraft] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -768,7 +823,13 @@ export function NotepadPopover({
     if (!open) return;
     const close = (event: PointerEvent) => {
       const target = event.target as Element;
-      if (target.closest?.("[data-note-preview], [data-note-panel]")) return;
+      if (
+        target.closest?.(
+          "[data-note-preview], [data-note-panel], [data-note-trigger]",
+        )
+      ) {
+        return;
+      }
       if (!triggerRef.current?.contains(target)) {
         finishEditing(null);
         if (viewMode === "markdown" && markdownDirty) {
@@ -799,6 +860,7 @@ export function NotepadPopover({
     };
   }, [
     open,
+    setOpen,
     editingId,
     viewMode,
     markdownDirty,
@@ -906,10 +968,8 @@ export function NotepadPopover({
     event?.preventDefault();
     const text = draft.trim();
     if (!text) return;
-    const parsed = parsePastedTodoLines(text);
-    if (parsed.length > 1) {
-      addManyToProject(TMP_PROJECT_ID, parsed);
-    } else if (parsed.length === 1) {
+    const parsed = parsePastedTodoLines(draft);
+    if (parsed.length > 0) {
       addManyToProject(TMP_PROJECT_ID, parsed);
     } else {
       addInbox(text);
@@ -920,34 +980,7 @@ export function NotepadPopover({
   const edgeClass = (cursor: string, extra: string) =>
     `pointer-events-auto absolute z-10 border-0 bg-transparent p-0 ${cursor} ${extra}`;
 
-  const triggerIcon = (
-    <>
-      <HugeiconsIcon icon={CheckListIcon} size={14} />
-      {stats.pending > 0 && (
-        <span className="absolute -top-1 -right-1 min-w-3 rounded-sm bg-muted px-0.5 text-center text-[9px] leading-3 text-muted-foreground">
-          {stats.pending > 99 ? "99+" : stats.pending}
-        </span>
-      )}
-    </>
-  );
-
-  const trigger = dockHost
-    ? createPortal(
-        <button
-          ref={triggerRef}
-          type="button"
-          data-no-drag
-          aria-label="记事本"
-          title={"记事本（已暂靠顶栏）\n网页展示期间自动收靠至此以防遮挡，切回文件后恢复悬浮。"}
-          aria-expanded={open}
-          className="relative flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground aria-expanded:bg-accent aria-expanded:text-foreground"
-          onClick={() => setOpen((value) => !value)}
-        >
-          {triggerIcon}
-        </button>,
-        dockHost,
-      )
-    : (
+  const trigger = dockedToHeader ? null : (
       <div
         className="pointer-events-none fixed z-40"
         style={{ left: position.x, top: position.y }}
@@ -955,6 +988,7 @@ export function NotepadPopover({
         <button
           ref={triggerRef}
           type="button"
+          data-note-trigger="true"
           aria-label="记事本"
           title="记事本"
           aria-expanded={open}
@@ -993,7 +1027,7 @@ export function NotepadPopover({
               setPosition(next);
               uiState.setItem(POSITION_KEY, JSON.stringify(next));
             } else {
-              setOpen((value) => !value);
+              setOpen(!open);
             }
             drag.current = null;
           }}
@@ -1027,7 +1061,7 @@ export function NotepadPopover({
               strokeDasharray="16 74"
             />
           </svg>
-          {triggerIcon}
+          <NotepadTriggerIcon pending={stats.pending} />
         </button>
       </div>
     );
@@ -1124,25 +1158,31 @@ export function NotepadPopover({
 
             <Button
               type="button"
-              variant={viewMode === "todo" ? "secondary" : "ghost"}
-              size="xs"
-              className="h-5 px-1.5 text-[10px]"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={() => switchMode("todo")}
-            >
-              清单
-            </Button>
-            <Button
-              type="button"
               variant={viewMode === "markdown" ? "secondary" : "ghost"}
-              size="xs"
-              className="h-5 gap-0.5 px-1.5 text-[10px]"
-              title="切换 Markdown 源码模式"
+              size="icon-xs"
+              className="size-5"
+              aria-label={
+                viewMode === "todo"
+                  ? "切换到 Markdown 源码视图"
+                  : "切换到阅读视图"
+              }
+              title={
+                viewMode === "todo"
+                  ? "切换到 Markdown 源码视图"
+                  : viewMode === "markdown"
+                    ? "切回阅读视图（自动同步）"
+                    : "返回阅读视图"
+              }
               onPointerDown={(e) => e.stopPropagation()}
-              onClick={() => switchMode("markdown")}
+              onClick={() =>
+                switchMode(viewMode === "todo" ? "markdown" : "todo")
+              }
             >
-              <HugeiconsIcon icon={File01Icon} size={10} />
-              MD
+              {viewMode === "todo" ? (
+                <MarkdownModeIcon />
+              ) : (
+                <HugeiconsIcon icon={BookOpen01Icon} size={11} />
+              )}
             </Button>
             <Button
               type="button"
@@ -1152,7 +1192,9 @@ export function NotepadPopover({
               aria-label="回收站与导入导出"
               title="回收站与导入导出"
               onPointerDown={(e) => e.stopPropagation()}
-              onClick={() => switchMode("trash")}
+              onClick={() =>
+                switchMode(viewMode === "trash" ? "todo" : "trash")
+              }
             >
               <HugeiconsIcon icon={Delete02Icon} size={11} />
             </Button>
@@ -1279,9 +1321,10 @@ export function NotepadPopover({
                 className="mt-1.5 shrink-0 border-t border-border/60 pt-1.5"
                 onSubmit={submitInbox}
               >
-                <div className="flex min-h-[24px] items-center rounded bg-background/35 px-1.5">
+                <div className="flex min-h-[24px] items-center rounded bg-background/35 px-1.5 py-0.5">
                   <NoteInput
                     singleLine
+                    maxHeight={88}
                     value={draft}
                     placeholder="速记到 tmp（Enter 提交，支持粘贴多行 - [ ] 清单）"
                     onChange={setDraft}
@@ -1318,7 +1361,7 @@ export function NotepadPopover({
               <div className="flex shrink-0 items-center justify-between gap-1.5">
                 <span className="text-[10px] text-muted-foreground">
                   {markdownDirty
-                    ? "有未同步修改（切回清单自动保存）"
+                    ? "有未同步修改（切回阅读视图自动保存）"
                     : "已同步 SQLite"}
                 </span>
                 <div className="flex items-center gap-1">

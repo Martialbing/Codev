@@ -7,14 +7,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
-import { useAgentStore } from "@/modules/agent/store";
-import { copyToClipboard } from "@/modules/explorer/lib/contextActions";
-import { findSnapshotForPath, useVcsStore } from "@/modules/vcs/store";
-import { ForgeMarkdown, parseGithubRepoFromRemote } from "./ForgeMarkdown";
-import { ForgeMarkdownEditor } from "./ForgeMarkdownEditor";
-import { forgeCommentsCacheKey, useForgeStore } from "./store";
 import {
-  normalizeVcsPath,
   type ForgeCheckRun,
   type ForgeComment,
   type ForgeIssue,
@@ -22,19 +15,25 @@ import {
   type ForgePullRequest,
   type ForgeRepoOption,
   type ForgeTarget,
-} from "@/modules/vcs/types";
-import {
-  Alert02Icon,
-  ArrowDown01Icon,
-  CheckmarkCircle02Icon,
-  Copy01Icon,
-  GitBranchIcon,
-  Notification01Icon,
-  PencilEdit01Icon,
-  Refresh01Icon,
-} from "@hugeicons/core-free-icons";
+  isHostConnected,
+  normalizeVcsPath,
+  useHostConnected,
+} from "@/shared/host-rpc";
+import { copyToClipboard } from "@/shared/ui-primitives";
+import { findSnapshotForPath, useVcsStore } from "@/modules/vcs";
+import { ForgeMarkdown, parseGithubRepoFromRemote } from "./ForgeMarkdown";
+import { ForgeMarkdownEditor } from "./ForgeMarkdownEditor";
+import { forgeCommentsCacheKey, useForgeStore } from "./store";
+import Alert02Icon from "@hugeicons/core-free-icons/Alert02Icon";
+import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
+import CheckmarkCircle02Icon from "@hugeicons/core-free-icons/CheckmarkCircle02Icon";
+import Copy01Icon from "@hugeicons/core-free-icons/Copy01Icon";
+import GitBranchIcon from "@hugeicons/core-free-icons/GitBranchIcon";
+import Notification01Icon from "@hugeicons/core-free-icons/Notification01Icon";
+import PencilEdit01Icon from "@hugeicons/core-free-icons/PencilEdit01Icon";
+import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openExternalUrl } from "@/shared/ipc";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
@@ -238,10 +237,10 @@ export function ForgeInboxPanel({
   }, [inboxes, selectedRepoFullName, activeSnapRepoName]);
 
   const rootsKey = workspaceRoots.join("\n");
-  const agentConnected = useAgentStore((s) => s.connection === "connected");
+  const agentConnected = useHostConnected();
 
   const refreshReposList = useCallback(async () => {
-    if (useAgentStore.getState().connection !== "connected") return;
+    if (!isHostConnected()) return;
     setReposLoading(true);
     try {
       await loadForgeRepos(workspaceRoots);
@@ -254,7 +253,7 @@ export function ForgeInboxPanel({
 
   const reload = useCallback(
     async (force = false) => {
-      if (!force && useAgentStore.getState().connection !== "connected") return;
+      if (!force && !isHostConnected()) return;
       setSyncing(true);
       try {
         if (targetRoot) {
@@ -512,7 +511,7 @@ export function ForgeInboxPanel({
   };
 
   const openExternal = (url: string) => {
-    if (url) void openUrl(url).catch(() => undefined);
+    if (url) void openExternalUrl(url).catch(() => undefined);
   };
 
   const filteredRepos = useMemo(() => {

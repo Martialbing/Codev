@@ -7,13 +7,21 @@ import {
 } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
-import { VoiceSettingsPanel } from "@/modules/voice/VoiceSettingsPanel";
-import { Settings01Icon } from "@hugeicons/core-free-icons";
+import { usePreferencesStore } from "@/modules/settings";
+import { VoiceSettingsPanel } from "@/modules/voice";
+import { HOST_OPS, type HostOperation, onHostEvent } from "@/shared/host-rpc";
+import {
+  SettingCard,
+  SettingRow,
+  SettingSectionHeader,
+} from "@/shared/ui-primitives";
+import { useWorkspaceOrganization } from "@/shared/workspace-org";
+import Settings01Icon from "@hugeicons/core-free-icons/Settings01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
-import { onHostEvent } from "./hostEvents";
 import {
+  type CreatedDeviceToken,
   type PairedDevices as Devices,
   type Diagnosis,
   HarnessDocumentEditor,
@@ -21,25 +29,26 @@ import {
   type PairingInfo as Pairing,
   type PolicyMap,
   type RemoteStatus as Remote,
+  type RemoteConfigPatch,
   RemoteSettingsPanel,
   verdictMeta,
 } from "./AgentSettingsPanels";
 import { HarnessAssetsPanel } from "./HarnessAssetsPanel";
 import { HarnessIcon } from "./HarnessIcon";
 import { HarnessModelsPanel } from "./HarnessModelsPanel";
+import { PiAssetsPanel } from "./PiAssetsPanel";
+import { PiModelsPanel } from "./PiModelsPanel";
+import { PiRustSettingsPanel } from "./PiRustSettingsPanel";
+import {
+  matchAgentProjectColors,
+  setAgentProjectColorSyncEnabled,
+  useAgentProjectColorSyncEnabled,
+} from "./projectColors";
 import {
   setAgentReminderPreference,
   useAgentReminderPreferences,
 } from "./reminders/preferences";
 import { previewAgentSound } from "./reminders/sound";
-import { PiAssetsPanel } from "./PiAssetsPanel";
-import { PiModelsPanel } from "./PiModelsPanel";
-import { PiRustSettingsPanel } from "./PiRustSettingsPanel";
-import {
-  SettingCard,
-  SettingRow,
-  SettingSectionHeader,
-} from "./SettingPrimitives";
 import { useAgentStore } from "./store";
 import type { Harness } from "./types";
 
@@ -101,7 +110,6 @@ export function AgentSettings({
   const [acpModelsDirty, setAcpModelsDirty] = useState(false);
   const [voiceOpened, setVoiceOpened] = useState(false);
   const [voiceDirty, setVoiceDirty] = useState(false);
-  const [piVersion, setPiVersion] = useState("");
   const [settingsError, setSettingsError] = useState("");
   const [remote, setRemote] = useState<Remote>({ enabled: false });
   const [port, setPort] = useState("7331");
@@ -114,6 +122,15 @@ export function AgentSettings({
   const [codexAgentsDraft, setCodexAgentsDraft] = useState("");
   const [antigravityAgentsDraft, setAntigravityAgentsDraft] = useState("");
   const reminderPrefs = useAgentReminderPreferences();
+  const projectColorSyncEnabled = useAgentProjectColorSyncEnabled();
+  const workspaces = useAgentStore((s) => s.workspaces);
+  const explorerRoots = usePreferencesStore((s) => s.workspaceRoots);
+  const explorerOrganization = useWorkspaceOrganization();
+  const matchedProjectCount = matchAgentProjectColors(
+    workspaces,
+    explorerRoots,
+    explorerOrganization,
+  ).matchedCount;
   const [pair, setPair] = useState<Pairing | null>(null);
   const [qr, setQr] = useState("");
   const [address, setAddress] = useState("");
@@ -134,25 +151,34 @@ export function AgentSettings({
     }
   }, []);
 
-  const refreshRemote = useCallback(async () => {
-    try {
-      const [nextRemote, nextDevices] = await Promise.all([
-        useAgentStore.getState().command<Remote>("host.remote.status"),
-        useAgentStore.getState().command<Devices>("host.devices"),
-      ]);
-      setRemote(nextRemote);
-      applyDevices(nextDevices);
-    } catch (e) {
-      setSettingsError(String(e));
-      report(e);
-    }
-  }, [applyDevices, report]);
+  const refreshRemote = useCallback(
+    async (syncPort = false) => {
+      try {
+        const [nextRemote, nextDevices] = await Promise.all([
+          useAgentStore.getState().command<Remote>(HOST_OPS.hostRemoteStatus),
+          useAgentStore.getState().command<Devices>(HOST_OPS.hostDevices),
+        ]);
+        setRemote(nextRemote);
+        if (syncPort) {
+          const nextPort = nextRemote.port ?? nextRemote.configuredPort;
+          if (typeof nextPort === "number" && nextPort > 0) {
+            setPort(String(nextPort));
+          }
+        }
+        applyDevices(nextDevices);
+      } catch (e) {
+        setSettingsError(String(e));
+        report(e);
+      }
+    },
+    [applyDevices, report],
+  );
 
   const refresh = useCallback(async () => {
     try {
       const [remote, devices, diag, pol, harnesses] = await Promise.all([
-        useAgentStore.getState().command<Remote>("host.remote.status"),
-        useAgentStore.getState().command<Devices>("host.devices"),
+        useAgentStore.getState().command<Remote>(HOST_OPS.hostRemoteStatus),
+        useAgentStore.getState().command<Devices>(HOST_OPS.hostDevices),
         useAgentStore
           .getState()
           .command<{ items?: Diagnosis[] }>("harness.diagnose"),
@@ -163,6 +189,10 @@ export function AgentSettings({
       ]);
       useAgentStore.setState({ harnesses });
       setRemote(remote);
+      const nextPort = remote.port ?? remote.configuredPort;
+      if (typeof nextPort === "number" && nextPort > 0) {
+        setPort(String(nextPort));
+      }
       applyDevices(devices);
       setDiagnoses(
         Object.fromEntries((diag?.items ?? []).map((item) => [item.id, item])),
@@ -192,28 +222,11 @@ export function AgentSettings({
 
   useEffect(() => {
     if (!open) return;
-    let cancelled = false;
     setSettingsError("");
     setDocsInfo(null);
     setDiagnoses({});
-    setPiVersion("正在读取…");
     void refresh();
     void loadDocs();
-    void useAgentStore
-      .getState()
-      .command<{ version: string }>("pi.version")
-      .then((result) => {
-        if (!cancelled) setPiVersion(result.version || "未知版本");
-      })
-      .catch((error) => {
-        if (!cancelled)
-          setPiVersion(
-            `读取失败：${error instanceof Error ? error.message : String(error)}`,
-          );
-      });
-    return () => {
-      cancelled = true;
-    };
   }, [open, refresh, loadDocs]);
 
   const inRemoteTab = open && panel === "general" && generalTab === "remote";
@@ -252,7 +265,7 @@ export function AgentSettings({
     };
   }, [pair, address, showError]);
 
-  const act = async (operation: string, payload: unknown = {}) => {
+  const act = async (operation: HostOperation, payload: unknown = {}) => {
     try {
       await useAgentStore.getState().command(operation, payload);
       if (
@@ -327,7 +340,8 @@ export function AgentSettings({
       case "pi-rust":
         return {
           title: "Pi Rust",
-          subtitle: "Windows x64 运行器，独立配置目录并单向同步 Pi 模型（登录已禁用）",
+          subtitle:
+            "Windows x64 运行器，独立配置目录并单向同步 Pi 模型（登录已禁用）",
         };
       case "acp:codex":
         return { title: "Codex", subtitle: "OpenAI Codex CLI (ACP)" };
@@ -680,7 +694,6 @@ export function AgentSettings({
                           harness={harness}
                           diagnosis={diagnoses[harness.id]}
                           policy={policies[harness.id]}
-                          piVersion={piVersion}
                           quickCreateEnabled={quickHarnesses.includes(
                             harness.id,
                           )}
@@ -701,6 +714,7 @@ export function AgentSettings({
                               ...patch,
                             });
                           }}
+                          onRefresh={refresh}
                         />
                       </div>
                     );
@@ -772,6 +786,41 @@ export function AgentSettings({
                   </section>
                 )}
 
+                {panel === "general" && generalTab === "prefs" && (
+                  <section className="space-y-4">
+                    <SettingSectionHeader
+                      title="项目外观"
+                      description="与左侧工作区文件夹配色保持视觉呼应，仅匹配同名项目。"
+                    />
+                    <SettingCard>
+                      <SettingRow
+                        htmlFor="agent-project-color-sync-switch"
+                        title="同步左侧工作区颜色"
+                        description={
+                          <span>
+                            开启后，仅将名称完全一致的左侧工作区文件夹颜色柔和同步到
+                            Agent 项目图标。
+                            {projectColorSyncEnabled && (
+                              <span className="ml-1 text-foreground/80">
+                                当前已匹配 {matchedProjectCount} 个同名项目。
+                              </span>
+                            )}
+                          </span>
+                        }
+                        control={
+                          <Switch
+                            id="agent-project-color-sync-switch"
+                            checked={projectColorSyncEnabled}
+                            onCheckedChange={(checked) => {
+                              setAgentProjectColorSyncEnabled(checked);
+                            }}
+                          />
+                        }
+                      />
+                    </SettingCard>
+                  </section>
+                )}
+
                 {open && voiceOpened && (
                   <div hidden={panel !== "general" || generalTab !== "voice"}>
                     <VoiceSettingsPanel
@@ -795,7 +844,7 @@ export function AgentSettings({
                     onStartPair={() =>
                       void useAgentStore
                         .getState()
-                        .command<Pairing>("host.pair.start")
+                        .command<Pairing>(HOST_OPS.hostPairStart)
                         .then((nextPair) => {
                           setPair(nextPair);
                           setAddress(
@@ -808,7 +857,30 @@ export function AgentSettings({
                         })
                         .catch(showError)
                     }
-                    onRefreshStatus={() => void refreshRemote()}
+                    onRefreshStatus={() => void refreshRemote(true)}
+                    onSaveConfig={async (patch: RemoteConfigPatch) => {
+                      const ok = await act(HOST_OPS.hostRemoteConfigSet, patch);
+                      if (ok && patch.port != null) {
+                        setPort(String(patch.port));
+                      }
+                      return ok;
+                    }}
+                    onCreateToken={async (deviceName: string) => {
+                      try {
+                        const created = await useAgentStore
+                          .getState()
+                          .command<CreatedDeviceToken>(
+                            HOST_OPS.hostDeviceTokenCreate,
+                            { deviceName },
+                          );
+                        await refreshRemote(false);
+                        setSettingsError("");
+                        return created;
+                      } catch (error) {
+                        showError(error);
+                        return null;
+                      }
+                    }}
                     onReset={() => {
                       if (
                         !window.confirm(
@@ -816,13 +888,13 @@ export function AgentSettings({
                         )
                       )
                         return;
-                      void act("host.remote.reset").then((ok) => {
+                      void act(HOST_OPS.hostRemoteReset).then((ok) => {
                         if (!ok) return;
                         setPair(null);
                         setQr("");
                         setAddress("");
                         setPort("7331");
-                        toast.success("已清空手机连接配置");
+                        toast.success("已清空远程连接配置");
                       });
                     }}
                     onAct={act}

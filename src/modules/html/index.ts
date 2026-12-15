@@ -1,1 +1,2 @@
-export { HtmlStack } from "./HtmlStack";
+export { HtmlPreviewPane } from "./HtmlPreviewPane";
+export { HtmlStack } from "./HtmlStackLazy";

@@ -1,7 +1,7 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles/globals.css";
 
-import { invoke } from "@tauri-apps/api/core";
+import { ptyCloseAll } from "@/shared/ipc";
 import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import ReactDOM from "react-dom/client";
@@ -62,12 +62,13 @@ function blockHtml5DragStart(event: DragEvent) {
 }
 document.addEventListener("dragstart", blockHtml5DragStart);
 
-// Reap PTY sessions orphaned by a prior webview load before any tab spawns.
-await invoke("pty_close_all").catch(() => {});
-
-// Seed before first paint so default tab mounts at target cwd (no flicker).
-await initLaunchDir();
-await initUiState().catch((error) => console.error("读取界面状态失败", error));
+// Reap orphaned PTYs and seed boot directory & persisted UI state in parallel
+// before mounting React so startup avoids serial IPC latency.
+await Promise.all([
+  ptyCloseAll().catch(() => {}),
+  initLaunchDir(),
+  initUiState().catch((error) => console.error("读取界面状态失败", error)),
+]);
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <App />,

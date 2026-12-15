@@ -1,3 +1,5 @@
+import { readJson, STORAGE_KEYS, writeJson } from "@/lib/clientStorage";
+import type { HostOperation } from "@/shared/host-rpc";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,9 +10,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { VoiceInputButton } from "@/modules/voice/VoiceInputButton";
+import { VoiceInputButton } from "@/modules/voice";
 import { SkillMentionInput } from "@/modules/agent/SkillMentionInput";
-import { ZoomableImage } from "@/modules/reader/ZoomableImage";
+import { ZoomableImage } from "@/modules/reader";
 import {
   base64ImageSrc,
   draftHasPayload,
@@ -24,12 +26,10 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  ArrowUp01Icon,
-  Cancel01Icon,
-  Delete02Icon,
-  PencilEdit01Icon,
-} from "@hugeicons/core-free-icons";
+import ArrowUp01Icon from "@hugeicons/core-free-icons/ArrowUp01Icon";
+import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
+import Delete02Icon from "@hugeicons/core-free-icons/Delete02Icon";
+import PencilEdit01Icon from "@hugeicons/core-free-icons/PencilEdit01Icon";
 import {
   canAcceptViewportSlot,
   MAX_AGENT_VIEWPORTS,
@@ -39,7 +39,7 @@ import {
   type Draft,
 } from "./store";
 import { ContextViz } from "./ContextViz";
-import { BranchDropdown } from "@/modules/vcs/BranchDropdown";
+import { BranchDropdown } from "@/modules/vcs";
 import { describeToolCall } from "./toolFormat";
 import { findAwaitingBackgroundTools } from "./turnTimeline";
 import {
@@ -133,7 +133,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
     if (
       !connected ||
       !session.workspaceId ||
-      session.harnessId !== "acp:antigravity"
+      !session.capabilities.supportsWorkspaceSkills
     )
       return;
     let cancelled = false;
@@ -166,6 +166,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
     session.instanceId,
     session.harnessId,
     session.workspaceId,
+    session.capabilities.supportsWorkspaceSkills,
   ]);
 
   const readHistory = () => {
@@ -178,15 +179,12 @@ export function AgentComposer({ session }: { session: SessionView }) {
       seen.add(text);
       merged.push(text);
     };
-    try {
-      const saved = JSON.parse(
-        localStorage.getItem(`codev.agent.prompts:${session.id}`) ?? "[]",
-      );
-      if (Array.isArray(saved)) {
-        for (const item of saved) push(item);
-      }
-    } catch {
-      /* optional prompt history */
+    const saved = readJson<unknown>(
+      `${STORAGE_KEYS.agentPromptHistoryPrefix}${session.id}`,
+      [],
+    );
+    if (Array.isArray(saved)) {
+      for (const item of saved) push(item);
     }
     for (let i = session.messages.length - 1; i >= 0; i -= 1) {
       const m = session.messages[i];
@@ -197,18 +195,11 @@ export function AgentComposer({ session }: { session: SessionView }) {
   const recordPrompt = (text: string) => {
     const value = text.trim();
     if (!value) return;
-    try {
-      const next = [
-        value,
-        ...readHistory().filter((item) => item !== value),
-      ].slice(0, 50);
-      localStorage.setItem(
-        `codev.agent.prompts:${session.id}`,
-        JSON.stringify(next),
-      );
-    } catch {
-      /* optional prompt history */
-    }
+    const next = [
+      value,
+      ...readHistory().filter((item) => item !== value),
+    ].slice(0, 50);
+    writeJson(`${STORAGE_KEYS.agentPromptHistoryPrefix}${session.id}`, next);
     historyIndex.current = -1;
     historyDraft.current = null;
   };
@@ -257,13 +248,15 @@ export function AgentComposer({ session }: { session: SessionView }) {
     return desc.target || desc.title;
   }, [awaitingBackgroundTools]);
   const liveSteerAwaitingBackground =
-    busy && awaitingBackground && session.harnessId === "acp:antigravity";
+    busy &&
+    awaitingBackground &&
+    Boolean(session.capabilities.supportsBackgroundSteerWait);
   useEffect(() => {
     if (
-      (!piRust &&
-        session.harnessId !== "pi" &&
-        session.harnessId !== "acp:codex" &&
-        session.harnessId !== "acp:antigravity") ||
+      !(
+        session.capabilities.supportsSkills ||
+        session.capabilities.supportsOfflineModelConfig
+      ) ||
       !invocationOpen ||
       !connected ||
       session.readOnly ||
@@ -273,8 +266,8 @@ export function AgentComposer({ session }: { session: SessionView }) {
     const store = useAgentStore.getState();
     void store.command("session.connect", {}, session.id).catch(store.report);
   }, [
-    piRust,
-    session.harnessId,
+    session.capabilities.supportsSkills,
+    session.capabilities.supportsOfflineModelConfig,
     invocationOpen,
     connected,
     session.id,
@@ -282,14 +275,13 @@ export function AgentComposer({ session }: { session: SessionView }) {
     session.instanceId,
   ]);
 
-  const acpOfflineConfigurable =
-    session.harnessId === "acp:antigravity" ||
-    session.harnessId === "acp:codex";
   const modelOrThinkingDisabled =
     !connected ||
     starting ||
     session.readOnly ||
-    (!nativePi && !acpOfflineConfigurable && !session.instanceId);
+    (!nativePi &&
+      !session.capabilities.supportsOfflineModelConfig &&
+      !session.instanceId);
   const configDisabled =
     !connected || starting || session.readOnly || (!nativePi && !session.instanceId);
   const modelPending = nativePi && !session.readOnly && starting;
@@ -327,7 +319,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
   const update = (patch: Partial<typeof draft>) =>
     useAgentStore.getState().setDraft(session.id, patch);
   const report = useAgentStore.getState().report;
-  const action = (operation: string, payload: unknown = {}) =>
+  const action = (operation: HostOperation, payload: unknown = {}) =>
     useAgentStore
       .getState()
       .command(operation, payload, session.id)
@@ -360,7 +352,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
             : "Antigravity",
     };
   });
-  if (session.harnessId === "acp:antigravity") {
+  if (session.capabilities.supportsWorkspaceSkills) {
     const existing = new Set(entries.map((entry) => entry.token.toLowerCase()));
     for (const skill of skills) {
       const token = `/${skill.name}`;
@@ -388,7 +380,6 @@ export function AgentComposer({ session }: { session: SessionView }) {
       });
   }
   if (
-    !mobile &&
     session.capabilities.supportsFork &&
     !entries.some((entry) => entry.token.toLowerCase() === "/fork")
   ) {
@@ -415,7 +406,10 @@ export function AgentComposer({ session }: { session: SessionView }) {
     if (!trigger || (entry.local && busy)) return;
     let before = draft.text.slice(0, trigger.start);
     const after = draft.text.slice(trigger.end);
-    if (entry.group === "技能" && session.harnessId !== "acp:codex") {
+    if (
+      entry.group === "技能" &&
+      session.capabilities.supportsSlashSkillInvocation !== false
+    ) {
       const existing = before.match(/^(\/[^\s]+)\s*/u);
       if (
         existing &&
@@ -490,7 +484,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
     const localSupported =
       localMatch?.[1] === "compact"
         ? session.capabilities.supportsCompaction
-        : !mobile && session.capabilities.supportsFork;
+        : session.capabilities.supportsFork;
     const localAllowed = localMatch?.[1] === "compact" ? nativePi : true;
     const local =
       localAllowed &&
@@ -1000,22 +994,19 @@ export function AgentComposer({ session }: { session: SessionView }) {
             const images = Array.from(e.clipboardData.files).filter((f) =>
               f.type.startsWith("image/"),
             );
-            if (
-              !images.length ||
-              (!session.capabilities.supportsImages && !piRust)
-            )
-              return;
+            if (!images.length || session.readOnly) return;
             e.preventDefault();
             void resolveAgentImageSupport(session.id)
               .then((supported) => {
                 if (supported) return addImages(images);
-                notifyAgent("当前模型不支持图片", "info");
+                notifyAgent("当前代理或模型不支持图片", "info");
               })
               .catch(report);
           }}
         />
         {trigger && (
           <div
+            data-web-overlay="true"
             className="agent-invocation-menu reader-scrollbar"
             role="listbox"
             aria-label={trigger.prefix === "$" ? "技能" : "命令与技能"}
@@ -1333,7 +1324,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
         <BranchDropdown
           cwd={cwd}
           harnessId={session.harnessId}
-          disabled={mobile}
+          disabled={session.readOnly}
         />
       )}
     </footer>

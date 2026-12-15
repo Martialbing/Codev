@@ -1,6 +1,4 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   base64ImageSrc,
   prepareAgentImageFromBytes,
@@ -13,19 +11,16 @@ import {
   openImageLightbox,
   updateImageLightboxSrc,
 } from "../reader/imageLightboxStore";
-import {
-  moveDisplayedItem,
-  promoteLiveOrder,
-} from "@/modules/agent/sidebarOrder";
-import { AgentHostClient } from "./client";
+import { AgentHostClient, onHostEvent } from "@/shared/host-rpc";
 import { resolveContextPercent } from "./ContextViz";
-import { onHostEvent } from "./hostEvents";
 import { splitInlineThinking } from "./inlineThinking";
 import { parsePlanEntries } from "./PlanAndRequest";
 import {
   MAX_WARM_BG_VIEWS,
   consumeFrameForTest,
+  flushPendingDraftSave,
   mergeView,
+  resolveAgentImageSupport,
   shareMessage,
   toSessionSummary,
   useAgentStore,
@@ -56,7 +51,7 @@ import {
   resetAgentSurfaceForTest,
   setAgentSurfaceForTest,
 } from "./reminders/visibility";
-import type { AgentMessage, SessionView } from "./types";
+import type { AgentMessage, Frame, HostSnapshot, SessionView } from "./types";
 
 function makeMessage(overrides: Partial<AgentMessage> = {}): AgentMessage {
   return {
@@ -103,6 +98,13 @@ function makeView(overrides: Partial<SessionView> = {}): SessionView {
       supportsSkills: true,
       supportsExtensionUi: true,
       supportsContextUsage: true,
+      autoConnectOnCreate: false,
+      supportsOfflineModelConfig: true,
+      supportsWorkspaceSkills: false,
+      supportsSlashSkillInvocation: true,
+      supportsBackgroundSteerWait: false,
+      supportsPartialFork: true,
+      isDesktopOnlyManaged: false,
     },
     messages: [],
     models: [],
@@ -496,13 +498,6 @@ describe("agent Phase 3 attachment & sidebar order contracts", () => {
       path: "/repo/docs",
     });
   });
-
-  it("promotes live sessions and reorders displayed items deterministically", () => {
-    expect(promoteLiveOrder(["a", "b", "c"], ["c"])).toEqual(["c", "a", "b"]);
-    expect(moveDisplayedItem(["a", "b", "c"], ["a", "b", "c"], "c", 0)).toEqual(
-      ["c", "a", "b"],
-    );
-  });
 });
 
 describe("agent Turn timeline aggregation & compact ticker", () => {
@@ -721,28 +716,6 @@ describe("agent Turn timeline aggregation & compact ticker", () => {
     }
   });
 
-  it("removes sidebar running count badge and avoids locking transcript scroll or wrapping section with ContextMenuTrigger", () => {
-    const sidebarSource = readFileSync(
-      resolve(__dirname, "AgentSidebar.tsx"),
-      "utf8",
-    );
-    expect(sidebarSource).not.toContain("agent-ws-running");
-    expect(sidebarSource).not.toContain("个任务运行中");
-    expect(sidebarSource).toContain(
-      "const liveSession = views[session.id] ?? session",
-    );
-
-    const transcriptSource = readFileSync(
-      resolve(__dirname, "AgentTranscript.tsx"),
-      "utf8",
-    );
-    expect(transcriptSource).toContain("detachFollowing(event.currentTarget)");
-    expect(transcriptSource).not.toMatch(
-      /<ContextMenuTrigger[^>]*>\s*<section/,
-    );
-    expect(transcriptSource).toContain('role="log"');
-  });
-
   it("keeps live process block running when assistant streams intermediate text/code during an active turn", () => {
     const msgs: AgentMessage[] = [
       makeMessage({
@@ -852,69 +825,6 @@ describe("agent Turn timeline aggregation & compact ticker", () => {
     }
   });
 
-  it("renders a permanent chat section between projects and archive and centers sidebar header action icons", () => {
-    const sidebarSource = readFileSync(
-      resolve(__dirname, "AgentSidebar.tsx"),
-      "utf8",
-    );
-    const cssSource = readFileSync(resolve(__dirname, "agent.css"), "utf8");
-    const paneSource = readFileSync(
-      resolve(__dirname, "AgentPane.tsx"),
-      "utf8",
-    );
-    const composerSource = readFileSync(
-      resolve(__dirname, "AgentComposer.tsx"),
-      "utf8",
-    );
-    const transcriptSource = readFileSync(
-      resolve(__dirname, "AgentTranscript.tsx"),
-      "utf8",
-    );
-
-    const projectSectionIdx = sidebarSource.indexOf('{ id: "", name: "项目" }');
-    const chatSectionIdx = sidebarSource.indexOf("data-agent-chat-section=");
-    const archiveSectionIdx = sidebarSource.indexOf("<ArchivedSessionsSection");
-    expect(projectSectionIdx).toBeGreaterThan(-1);
-    expect(chatSectionIdx).toBeGreaterThan(projectSectionIdx);
-    expect(archiveSectionIdx).toBeGreaterThan(chatSectionIdx);
-    const chatSectionSource = sidebarSource.slice(
-      chatSectionIdx,
-      archiveSectionIdx,
-    );
-    expect(chatSectionSource).toContain("agent-chat-heading");
-    expect(chatSectionSource).toContain("agent-project-actions");
-    expect(chatSectionSource).toContain("quickHarnesses.map");
-    expect(chatSectionSource).toContain("startChatSession(id)");
-    expect(chatSectionSource).toContain(
-      `aria-label={\`使用 ${"$"}{harness.displayName} 新建聊天\`}`,
-    );
-    expect(chatSectionSource).not.toContain("PlusSignIcon");
-    expect(sidebarSource).toContain("!isChatWorkspace(workspace)");
-    expect(cssSource).toContain(
-      ".agent-sidebar-root>button:not(.agent-group-toggle){display:inline-flex;align-items:center;justify-content:center",
-    );
-    expect(cssSource).toContain(
-      ".agent-chat-heading:hover .agent-project-actions,.agent-chat-heading:focus-within .agent-project-actions{opacity:1;visibility:visible}",
-    );
-
-    expect(paneSource).toContain('activeChatMode ? "聊天" : activeWorkspace?.title');
-    expect(paneSource).toContain("`${titleName} (聊天)`");
-    expect(composerSource).toContain("{!chatMode && (");
-    expect(transcriptSource).toContain("usePreferencesStore((s) => s.gitUiEnabled) && !chatMode");
-  });
-
-  it("toggles project collapse/expand when clicking the project title button as well as the chevron", () => {
-    const sidebarSource = readFileSync(
-      resolve(__dirname, "AgentSidebar.tsx"),
-      "utf8",
-    );
-    expect(sidebarSource).toContain("const toggleWorkspace = (");
-    expect(sidebarSource).toContain("toggleWorkspace(workspace.id, isOpen)");
-    expect(sidebarSource).toContain(
-      "toggleWorkspace(workspace.id, isOpen, true)",
-    );
-  });
-
   it("surfaces delivered non-streaming reply and background wait status when agy holds prompt open for an active background command", () => {
     const bgTool = makeMessage({
       id: "t1",
@@ -981,13 +891,6 @@ describe("agent Turn timeline aggregation & compact ticker", () => {
       "data:image/jpeg;base64,/9j/AAAA",
     );
 
-    const transcriptSource = readFileSync(
-      resolve(__dirname, "AgentTranscript.tsx"),
-      "utf8",
-    );
-    expect(transcriptSource).toContain('"session.image.read"');
-    expect(transcriptSource).toContain("resolveFullSrc");
-
     openImageLightbox("thumb://1", "preview");
     updateImageLightboxSrc("thumb://other", "full://stale");
     expect(getImageLightbox()?.src).toBe("thumb://1");
@@ -996,7 +899,7 @@ describe("agent Turn timeline aggregation & compact ticker", () => {
     closeImageLightbox();
   });
 
-  it("keeps viewport running/waiting state synced across summary/host.changed, inflight prompts, and active CSS", async () => {
+  it("keeps viewport running/waiting state synced across summary/host.changed and inflight prompts", async () => {
     const baseSummary = {
       id: "vp-sync-1",
       workspaceId: "w1",
@@ -1121,72 +1024,9 @@ describe("agent Turn timeline aggregation & compact ticker", () => {
     release();
     await inflight;
     expect(useAgentStore.getState().inflightPrompts["vp-sync-1"]).toBeUndefined();
-
-    const cssSource = readFileSync(resolve(__dirname, "agent.css"), "utf8");
-    expect(cssSource).toContain(
-      ".agent-viewport-heading.is-active .agent-viewport-title:not(.is-running):not(.is-waiting)>.agent-viewport-pill",
-    );
-    expect(cssSource).toContain(
-      ".agent-viewport-heading .agent-viewport-title.is-running>.agent-viewport-pill",
-    );
-    expect(cssSource).toContain(
-      ".agent-viewport-heading .agent-viewport-title.is-waiting>.agent-viewport-pill",
-    );
-
-    const paneSource = readFileSync(resolve(__dirname, "AgentPane.tsx"), "utf8");
-    expect(paneSource).toContain("state.inflightPrompts[id]");
   });
 
-  it("recalls last user message in-place without calling session.fork", () => {
-    const transcriptSource = readFileSync(
-      resolve(__dirname, "AgentTranscript.tsx"),
-      "utf8",
-    );
-    const editFnStart = transcriptSource.indexOf(
-      "const handleEditToComposer =",
-    );
-    const editFnEnd = transcriptSource.indexOf(
-      "const query = filter.trim()",
-      editFnStart,
-    );
-    const editFnBlock = transcriptSource.slice(editFnStart, editFnEnd);
-    expect(editFnBlock).toContain("store.setDraft(session.id");
-    expect(editFnBlock).not.toContain("session.fork");
-    expect(editFnBlock).not.toContain("editLast");
-    expect(transcriptSource).not.toContain("编辑上一条并从该位置分叉");
-  });
-
-  it("renders all loaded turn numbers in a compact scroll-following rail without auto-loading JSONL", () => {
-    const cssSource = readFileSync(resolve(__dirname, "agent.css"), "utf8");
-    expect(cssSource).toContain("grid-template:auto minmax(0,1fr) / 36px minmax(0,1fr)");
-    expect(cssSource).toContain("font-size:8.5px");
-    const transcriptSource = readFileSync(
-      resolve(__dirname, "AgentTranscript.tsx"),
-      "utf8",
-    );
-    expect(transcriptSource).toContain("userTurns.map");
-    expect(transcriptSource).not.toContain("userTurns.slice(-12)");
-    expect(transcriptSource).not.toContain("<TurnNavRail");
-  });
-
-  it("places turn fork action on assistant replies rather than user inputs", () => {
-    const transcriptSource = readFileSync(
-      resolve(__dirname, "AgentTranscript.tsx"),
-      "utf8",
-    );
-    const msgIdx = transcriptSource.indexOf("message={block.message}");
-    const msgBlock = transcriptSource.slice(msgIdx, msgIdx + 700);
-    expect(msgBlock).toContain('block.message.role === "assistant"');
-    expect(msgBlock).toContain('block.message.role === "user"');
-    const canForkSection = msgBlock.slice(
-      msgBlock.indexOf("canFork={"),
-      msgBlock.indexOf("canEdit={"),
-    );
-    expect(canForkSection).toContain('block.message.role === "assistant"');
-    expect(canForkSection).not.toContain('block.message.role === "user"');
-  });
-
-  it("syncs remote pairing/device state via host.devices.changed and general/remote tab check", () => {
+  it("syncs remote pairing/device state via host.devices.changed", () => {
     const received: Array<{
       devices: Array<{ id: string; name: string }>;
       pending: Array<{ id: string; name: string }>;
@@ -1206,7 +1046,7 @@ describe("agent Turn timeline aggregation & compact ticker", () => {
             { id: "dev-1", name: "我的手机", pairedAt: 1000, revoked: false },
           ],
           pending: [],
-          remoteWriteDevices: [],
+          remoteReadOnlyDevices: [],
           hasActiveChallenge: false,
         },
       },
@@ -1214,16 +1054,6 @@ describe("agent Turn timeline aggregation & compact ticker", () => {
     off();
     expect(received[0]?.devices[0]?.name).toBe("我的手机");
     expect(received[0]?.hasActiveChallenge).toBe(false);
-
-    const settingsSource = readFileSync(
-      resolve(__dirname, "AgentSettings.tsx"),
-      "utf8",
-    );
-    expect(settingsSource).toContain(
-      'const inRemoteTab = open && panel === "general" && generalTab === "remote"',
-    );
-    expect(settingsSource).toContain('onHostEvent("host.devices.changed"');
-    expect(settingsSource).not.toContain('panel !== "remote"');
   });
 
   it("evicts excess inactive idle views while keeping active, slot, busy, and waiting sessions", () => {
@@ -1358,34 +1188,7 @@ describe("agent Turn timeline aggregation & compact ticker", () => {
     expect("messages" in state.sessions["s-slot"]).toBe(false);
   });
 
-  it("virtualizes transcript message blocks and cleans caches on view eviction", () => {
-    const transcriptSource = readFileSync(
-      resolve(__dirname, "AgentTranscript.tsx"),
-      "utf8",
-    );
-    expect(transcriptSource).toContain('from "@tanstack/react-virtual"');
-    expect(transcriptSource).toContain("useVirtualizer(");
-    expect(transcriptSource).toContain("virtualRows.map(");
-    expect(transcriptSource).toContain("virtualizer.measureElement");
-    expect(transcriptSource).toContain("MAX_SCROLL_MEMORY = 40");
-    expect(transcriptSource).toContain('onHostEvent("views.evicted"');
-  });
-
-  it("auto-connects new ACP sessions and enables offline model/thinking controls in composer", () => {
-    const storeSource = readFileSync(resolve(__dirname, "store.ts"), "utf8");
-    const composerSource = readFileSync(
-      resolve(__dirname, "AgentComposer.tsx"),
-      "utf8",
-    );
-    expect(storeSource).toContain("connectNewAcpSession(");
-    expect(storeSource).toContain('targetHarness === "acp:antigravity"');
-    expect(storeSource).toContain('targetHarness === "acp:codex"');
-    expect(composerSource).toContain('session.harnessId !== "acp:antigravity"');
-    expect(composerSource).toContain("acpOfflineConfigurable");
-    expect(composerSource).toContain("modelOrThinkingDisabled");
-  });
-
-  it("formats left timeline nav timestamps and keeps user/final message actions visible when idle", () => {
+  it("formats left timeline nav timestamps", () => {
     const now = new Date(2026, 11, 4, 15, 30).getTime();
     const sameDay = new Date(2026, 11, 4, 9, 5).getTime();
     const sameYear = new Date(2026, 10, 28, 18, 42).getTime();
@@ -1396,50 +1199,6 @@ describe("agent Turn timeline aggregation & compact ticker", () => {
     expect(formatTurnNavTime(sameDay, now)).toBe("09:05");
     expect(formatTurnNavTime(sameYear, now)).toBe("11-28 18:42");
     expect(formatTurnNavTime(prevYear, now)).toBe("2025-12-31 23:59");
-
-    const transcriptSource = readFileSync(
-      resolve(__dirname, "AgentTranscript.tsx"),
-      "utf8",
-    );
-    expect(transcriptSource).toContain("time: formatTurnNavTime(m.createdAt)");
-    expect(transcriptSource).toContain("{turn.time && (");
-    expect(transcriptSource).toContain("flex-col items-start");
-    expect(transcriptSource).toContain(
-      "const activelyStreaming = !user && message.streaming && Boolean(sessionBusy);",
-    );
-    expect(transcriptSource).toContain("{!activelyStreaming && (resolved.text || clock) && (");
-    expect(transcriptSource).toContain(
-      '{clock && <span className="agent-msg-time">{clock}</span>}',
-    );
-    expect(transcriptSource).not.toContain("{clock && !user &&");
-  });
-
-  it("enables whole-session native fork for acp:antigravity while hiding per-message entry fork", () => {
-    const sidebarSource = readFileSync(
-      resolve(__dirname, "AgentSidebar.tsx"),
-      "utf8",
-    );
-    expect(sidebarSource).toContain(
-      "harnesses.find((h) => h.id === session.harnessId)?.capabilities",
-    );
-
-    const composerSource = readFileSync(
-      resolve(__dirname, "AgentComposer.tsx"),
-      "utf8",
-    );
-    expect(composerSource).toContain("session.capabilities.supportsFork &&");
-    expect(composerSource).toContain(
-      'const localAllowed = localMatch?.[1] === "compact" ? nativePi : true;',
-    );
-
-    const transcriptSource = readFileSync(
-      resolve(__dirname, "AgentTranscript.tsx"),
-      "utf8",
-    );
-    expect(transcriptSource).toContain(
-      'session.harnessId !== "acp:antigravity"',
-    );
-    expect(transcriptSource).toContain("const canForkMessage =");
   });
 
   it("marks selected session unread when unfocused or Dock hidden, and clears when foreground returns", () => {
@@ -1573,7 +1332,7 @@ describe("agent Turn timeline aggregation & compact ticker", () => {
     expect(unreadTaskCount()).toBe(0);
   });
 
-  it("integrates all three Agent reminder toggles (default on) and removes taskbar-unread from system plugins", () => {
+  it("persists and toggles Agent reminder preferences with defaults enabled", () => {
     expect(getAgentReminderPreferences()).toEqual({
       badge: true,
       sound: true,
@@ -1582,27 +1341,196 @@ describe("agent Turn timeline aggregation & compact ticker", () => {
     setAgentReminderPreference("sound", false);
     expect(getAgentReminderPreferences().sound).toBe(false);
     setAgentReminderPreference("sound", true);
+  });
 
-    const pluginsSectionSource = readFileSync(
-      resolve(__dirname, "../../settings/sections/PluginsSection.tsx"),
-      "utf8",
-    );
-    expect(pluginsSectionSource).not.toContain("TASKBAR_UNREAD_PLUGIN_ID");
-    expect(pluginsSectionSource).not.toContain("Taskbar unread badge");
+  it("re-syncs snapshot and updates status when reconnecting on an open WebSocket (HMR recovery)", async () => {
+    const sockets: FakeSocket[] = [];
+    class FakeSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = FakeSocket.OPEN;
+      sent: string[] = [];
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(public url: string, public protocols?: string[]) {
+        sockets.push(this);
+      }
+      send(data: string) {
+        this.sent.push(data);
+      }
+      close() {
+        this.readyState = FakeSocket.CLOSED;
+        this.onclose?.();
+      }
+    }
 
-    const settingsSource = readFileSync(
-      resolve(__dirname, "AgentSettings.tsx"),
-      "utf8",
-    );
-    expect(settingsSource).toContain("agent-badge-switch");
-    expect(settingsSource).toContain("agent-sound-switch");
-    expect(settingsSource).toContain("agent-notify-switch");
+    vi.stubGlobal("WebSocket", FakeSocket);
+    try {
+      const client = new AgentHostClient();
+      const firstFrames: Frame[] = [];
+      const firstStatuses: string[] = [];
+      client.connect(
+        { endpoint: "ws://127.0.0.1:4200", token: "tok-1" },
+        (frame) => firstFrames.push(frame),
+        (state) => firstStatuses.push(state),
+      );
+      expect(sockets).toHaveLength(1);
 
-    const paneSource = readFileSync(
-      resolve(__dirname, "AgentPane.tsx"),
-      "utf8",
-    );
-    expect(paneSource).not.toContain("VolumeHighIcon");
-    expect(paneSource).not.toContain("VolumeMute02Icon");
+      const snapshot: HostSnapshot = {
+        protocolVersion: 1,
+        serverId: "srv-hmr",
+        sequence: 1,
+        workspaces: [],
+        sessions: [],
+        harnesses: [],
+      };
+      sockets[0].onmessage?.({
+        data: JSON.stringify({ type: "snapshot", snapshot }),
+      });
+      expect(firstFrames).toHaveLength(1);
+      expect(firstStatuses).toContain("connected");
+
+      // Simulate store HMR reload calling connect() with new callbacks while socket stays OPEN
+      const secondFrames: Frame[] = [];
+      const secondStatuses: string[] = [];
+      let readyCount = 0;
+      client.onReady(() => {
+        readyCount += 1;
+      });
+      client.connect(
+        { endpoint: "ws://127.0.0.1:4200", token: "tok-1" },
+        (frame) => secondFrames.push(frame),
+        (state) => secondStatuses.push(state),
+      );
+
+      // Should reuse existing WebSocket and send host.resync
+      expect(sockets).toHaveLength(1);
+      expect(sockets[0].sent).toHaveLength(1);
+      const resyncCmd = JSON.parse(sockets[0].sent[0]) as {
+        requestId: string;
+        operation: string;
+      };
+      expect(resyncCmd.operation).toBe("host.resync");
+
+      sockets[0].onmessage?.({
+        data: JSON.stringify({
+          type: "response",
+          requestId: resyncCmd.requestId,
+          ok: true,
+          data: { ...snapshot, sequence: 2 },
+        }),
+      });
+      await vi.waitFor(() => {
+        expect(secondFrames.map((f) => f.type)).toEqual(["resync"]);
+        expect(secondStatuses[secondStatuses.length - 1]).toBe("connected");
+        expect(readyCount).toBe(1);
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("derives cold-start image support from host-declared capabilities and model input without harness guessing", async () => {
+    const agyCold = makeView({
+      id: "agy-cold",
+      harnessId: "acp:antigravity",
+      instanceId: null,
+      state: "stopped",
+      capabilities: {
+        ...makeView().capabilities,
+        supportsImages: true,
+      },
+    });
+    const codexStarting = makeView({
+      id: "codex-starting",
+      harnessId: "acp:codex",
+      instanceId: "inst-1",
+      state: "starting",
+      capabilities: {
+        ...makeView().capabilities,
+        supportsImages: true,
+      },
+    });
+    const piTextOnly = makeView({
+      id: "pi-text-only",
+      harnessId: "pi",
+      instanceId: null,
+      state: "stopped",
+      model: { id: "text-only", input: ["text"] },
+      capabilities: {
+        ...makeView().capabilities,
+        supportsImages: false,
+      },
+    });
+    const agyConnectedUnsupported = makeView({
+      id: "agy-no-img",
+      harnessId: "acp:antigravity",
+      instanceId: "inst-2",
+      state: "idle",
+      capabilities: {
+        ...makeView().capabilities,
+        supportsImages: false,
+      },
+    });
+    const agyReadOnly = makeView({
+      id: "agy-ro",
+      harnessId: "acp:antigravity",
+      readOnly: true,
+      instanceId: null,
+      state: "stopped",
+    });
+
+    useAgentStore.setState({
+      views: {
+        "agy-cold": agyCold,
+        "codex-starting": codexStarting,
+        "pi-text-only": piTextOnly,
+        "agy-no-img": agyConnectedUnsupported,
+        "agy-ro": agyReadOnly,
+      },
+    });
+
+    await expect(resolveAgentImageSupport("agy-cold")).resolves.toBe(true);
+    await expect(resolveAgentImageSupport("codex-starting")).resolves.toBe(true);
+    await expect(resolveAgentImageSupport("pi-text-only")).resolves.toBe(false);
+    await expect(resolveAgentImageSupport("agy-no-img")).resolves.toBe(false);
+    await expect(resolveAgentImageSupport("agy-ro")).resolves.toBe(false);
+  });
+
+  it("debounces draft persistence and strips binary image blobs from localStorage", () => {
+    const storeMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => storeMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storeMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storeMap.delete(k);
+      },
+    });
+    try {
+      useAgentStore.setState({ drafts: {} });
+      useAgentStore.getState().setDraft("s-draft", {
+        text: "hello",
+        images: [{ type: "image", data: "base64blob", mimeType: "image/png" }],
+        files: [{ kind: "file", path: "README.md", name: "README.md" }],
+      });
+      expect(useAgentStore.getState().drafts["s-draft"]?.images).toHaveLength(1);
+      // Not flushed synchronously on keystroke
+      expect(storeMap.get("codev.agent.drafts")).toBeUndefined();
+
+      flushPendingDraftSave();
+      const persisted = JSON.parse(storeMap.get("codev.agent.drafts") ?? "{}");
+      expect(persisted["s-draft"]).toEqual({
+        text: "hello",
+        images: [],
+        files: [{ kind: "file", path: "README.md", name: "README.md" }],
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

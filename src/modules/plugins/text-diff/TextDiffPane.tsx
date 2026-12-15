@@ -9,17 +9,15 @@ import {
 import { StateEffect, StateField } from "@codemirror/state";
 import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { Input } from "@/components/ui/input";
-import { useEditorThemeExt } from "@/modules/editor/lib/useEditorThemeExt";
+import { useEditorThemeExt } from "@/modules/editor";
 import {
   buildSharedExtensions,
   wordWrapExtension,
-} from "@/modules/editor/lib/extensions";
-import { findLiteralMatches } from "@/modules/editor/lib/textSearch";
-import {
-  ArrowDown01Icon,
-  ArrowUp01Icon,
-  Search01Icon,
-} from "@hugeicons/core-free-icons";
+} from "@/modules/editor";
+import { findLiteralMatches } from "@/shared/text-search";
+import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
+import ArrowUp01Icon from "@hugeicons/core-free-icons/ArrowUp01Icon";
+import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 

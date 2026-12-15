@@ -18,41 +18,30 @@ import { cn } from "@/lib/utils";
 import {
   ALL_LANGUAGES,
   EXPOSED_LANGUAGES,
-} from "@/modules/editor/lib/languageDefinitions";
-import { resolveDisplayName } from "@/modules/editor/lib/languageResolver";
-import { fileIconUrl } from "@/modules/explorer/lib/iconResolver";
-import { copyToClipboard } from "@/modules/explorer/lib/contextActions";
+} from "@/shared/language";
+import { resolveDisplayName } from "@/shared/language";
+import { fileIconUrl, useFileIconsReady } from "@/shared/file-icons";
+import { copyToClipboard } from "@/shared/ui-primitives";
 import { openExternalUrl } from "@/lib/external-link";
-import {
-  ArrowLeft01Icon,
-  ArrowRight01Icon,
-  Cancel01Icon,
-  ComputerTerminal02Icon,
-  Copy01Icon,
-  Globe02Icon,
-  LinkSquare02Icon,
-  PencilEdit02Icon,
-  Tick02Icon,
-} from "@hugeicons/core-free-icons";
+import ArrowLeft01Icon from "@hugeicons/core-free-icons/ArrowLeft01Icon";
+import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
+import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
+import ComputerTerminal02Icon from "@hugeicons/core-free-icons/ComputerTerminal02Icon";
+import Copy01Icon from "@hugeicons/core-free-icons/Copy01Icon";
+import Globe02Icon from "@hugeicons/core-free-icons/Globe02Icon";
+import LinkSquare02Icon from "@hugeicons/core-free-icons/LinkSquare02Icon";
+import PencilEdit02Icon from "@hugeicons/core-free-icons/PencilEdit02Icon";
+import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { labelFor } from "./lib/tabLabel";
 import { tabWheelDelta } from "./lib/tabScroll";
 import type { EditorTab, Tab } from "./lib/useTabs";
-
-type FileTab = Exclude<
-  Tab,
-  { kind: "terminal" } | { kind: "git-history" } | { kind: "web" }
->;
-
-/** 判断标签是否承载工作区文件。 */
-function isFileTab(tab: Tab): tab is FileTab {
-  return (
-    tab.kind !== "terminal" &&
-    tab.kind !== "git-history" &&
-    tab.kind !== "web"
-  );
-}
+import {
+  getTabTooltip,
+  hasTabUnsavedChanges,
+  isFileBackedTab as isFileTab,
+} from "./tabRegistry";
 
 type Props = {
   tabs: Tab[];
@@ -166,6 +155,7 @@ export function TabBar({
   compact,
 }: Props) {
   const translate = useT();
+  const iconsReady = useFileIconsReady();
   const scrollRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -365,7 +355,7 @@ export function TabBar({
                     value={String(t.id)}
                     data-tab-id={t.id}
                     data-tab-active={isActive ? "true" : undefined}
-                    title={t.kind === "web" ? t.url : undefined}
+                    title={getTabTooltip(t)}
                     onPointerDown={(e) => {
                       if (e.button !== 0) return;
                       if ((e.target as HTMLElement).closest("[data-no-drag]"))
@@ -509,7 +499,7 @@ export function TabBar({
                               className="flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-lg cursor-default focus:bg-accent focus:text-accent-foreground"
                             >
                               <img
-                                src={fileIconUrl(t.title)}
+                                src={fileIconUrl(t.title, iconsReady)}
                                 className="size-3.5 shrink-0 object-contain"
                                 alt=""
                               />
@@ -553,7 +543,7 @@ export function TabBar({
                                   className="flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-lg cursor-default focus:bg-accent focus:text-accent-foreground"
                                 >
                                   <img
-                                    src={fileIconUrl(`dummy.${lang.ext}`)}
+                                    src={fileIconUrl(`dummy.${lang.ext}`, iconsReady)}
                                     className="size-3.5 shrink-0 object-contain"
                                     alt=""
                                   />
@@ -584,11 +574,7 @@ export function TabBar({
                           </span>
                         )}
                       </span>
-                      {t.kind !== "terminal" &&
-                      t.kind !== "git-diff" &&
-                      t.kind !== "git-history" &&
-                      t.kind !== "web" &&
-                      t.dirty ? (
+                      {hasTabUnsavedChanges(t) ? (
                         <span
                           aria-label={translate("Unsaved changes")}
                           className="size-1.5 shrink-0 rounded-full bg-foreground/70"
@@ -808,6 +794,7 @@ function DropIndicator() {
 }
 
 export function TabIcon({ tab }: { tab: Tab }) {
+  const iconsReady = useFileIconsReady();
   if (tab.kind === "web") {
     return (
       <HugeiconsIcon
@@ -821,8 +808,8 @@ export function TabIcon({ tab }: { tab: Tab }) {
   if (isFileTab(tab)) {
     const url =
       tab.kind === "editor" && tab.overrideLanguage
-        ? fileIconUrl(`dummy.${tab.overrideLanguage}`)
-        : fileIconUrl(tab.title);
+        ? fileIconUrl(`dummy.${tab.overrideLanguage}`, iconsReady)
+        : fileIconUrl(tab.title, iconsReady);
     return url ? (
       <img
         src={url}

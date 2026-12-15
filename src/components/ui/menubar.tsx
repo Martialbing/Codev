@@ -2,8 +2,10 @@ import * as React from "react"
 import { Menubar as MenubarPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
+import { OverlayLockGuard } from "@/shared/overlay-lock"
 import { HugeiconsIcon } from "@hugeicons/react"
-import { Tick02Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons"
+import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon"
+import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon"
 
 function Menubar({
   className,
@@ -65,6 +67,7 @@ function MenubarContent({
   align = "start",
   alignOffset = -4,
   sideOffset = 8,
+  children,
   ...props
 }: React.ComponentProps<typeof MenubarPrimitive.Content>) {
   return (
@@ -76,7 +79,10 @@ function MenubarContent({
         sideOffset={sideOffset}
         className={cn("z-50 min-w-48 origin-(--radix-menubar-content-transform-origin) overflow-hidden rounded-3xl bg-popover p-1.5 text-popover-foreground shadow-lg ring-1 ring-foreground/5 duration-100 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 dark:ring-foreground/10 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95", className )}
         {...props}
-      />
+      >
+        <OverlayLockGuard reason="menubar" />
+        {children}
+      </MenubarPrimitive.Content>
     </MenubarPortal>
   )
 }

@@ -1,13 +1,11 @@
 import { useEffect, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  Cancel01Icon,
-  PencilEdit01Icon,
-  PlusSignIcon,
-  Tick02Icon,
-  ViewIcon,
-  ViewOffIcon,
-} from "@hugeicons/core-free-icons";
+import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
+import PencilEdit01Icon from "@hugeicons/core-free-icons/PencilEdit01Icon";
+import PlusSignIcon from "@hugeicons/core-free-icons/PlusSignIcon";
+import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
+import ViewIcon from "@hugeicons/core-free-icons/ViewIcon";
+import ViewOffIcon from "@hugeicons/core-free-icons/ViewOffIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -18,7 +16,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
-import { SettingNote, SettingSectionHeader } from "./SettingPrimitives";
+import { SettingNote, SettingSectionHeader } from "@/shared/ui-primitives";
 import { useAgentStore } from "./store";
 
 type Fields = { name: string; baseUrl: string; model: string; models: string[]; hasKey: boolean };
@@ -128,7 +126,19 @@ export function HarnessModelsPanel({
   const notice = (id: string, text: string, error = false) =>
     setNotices((previous) => ({ ...previous, [id]: { text, error } }));
 
-  const run = async <T,>(id: string, op: string, payload: Record<string, unknown> = {}) => {
+  const run = async <T,>(
+    id: string,
+    op:
+      | "save"
+      | "native.save"
+      | "import"
+      | "duplicate"
+      | "discover"
+      | "remove"
+      | "activate"
+      | "reconnect",
+    payload: Record<string, unknown> = {},
+  ) => {
     setBusy(true);
     notice(id, "");
     try {

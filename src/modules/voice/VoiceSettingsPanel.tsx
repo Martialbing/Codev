@@ -1,13 +1,11 @@
 import { useEffect, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  FloppyDiskIcon,
-  Key01Icon,
-  Refresh01Icon,
-  ViewIcon,
-  ViewOffIcon,
-  VolumeHighIcon,
-} from "@hugeicons/core-free-icons";
+import FloppyDiskIcon from "@hugeicons/core-free-icons/FloppyDiskIcon";
+import Key01Icon from "@hugeicons/core-free-icons/Key01Icon";
+import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
+import ViewIcon from "@hugeicons/core-free-icons/ViewIcon";
+import ViewOffIcon from "@hugeicons/core-free-icons/ViewOffIcon";
+import VolumeHighIcon from "@hugeicons/core-free-icons/VolumeHighIcon";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -23,7 +21,7 @@ import {
   SettingCard,
   SettingRow,
   SettingSectionHeader,
-} from "@/modules/agent/SettingPrimitives";
+} from "@/shared/ui-primitives";
 import { listVoiceConfig, readVoiceSecret, saveVoiceConfig } from "./native";
 import { notifyVoiceScopeConfigChanged } from "./output";
 import {

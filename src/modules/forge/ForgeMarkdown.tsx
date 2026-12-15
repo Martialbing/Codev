@@ -1,8 +1,8 @@
 import { cn } from "@/lib/utils";
-import { MarkdownLink } from "@/modules/markdown/MarkdownLink";
-import { MarkdownTable } from "@/modules/markdown/MarkdownTable";
-import { ZoomableImage } from "@/modules/reader/ZoomableImage";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { MarkdownLink } from "@/modules/markdown";
+import { MarkdownTable } from "@/modules/markdown";
+import { ZoomableImage } from "@/modules/reader";
+import { openExternalUrl } from "@/shared/ipc";
 import {
   createContext,
   type ComponentProps,
@@ -152,7 +152,7 @@ export const ForgeImage = memo(function ForgeImage({
         {normalized && (
           <button
             type="button"
-            onClick={() => void openUrl(normalized).catch(() => undefined)}
+            onClick={() => void openExternalUrl(normalized).catch(() => undefined)}
             className="rounded px-1.5 py-0.5 hover:bg-muted hover:text-foreground"
             title={normalized}
           >

@@ -15,16 +15,15 @@ import {
 import { WindowControls } from "@/components/WindowControls";
 import { useT } from "@/lib/i18n";
 import { IS_MAC, USE_CUSTOM_WINDOW_CONTROLS } from "@/lib/platform";
-import { fileIconUrl } from "@/modules/explorer/lib/iconResolver";
+import { fileIconUrl, useFileIconsReady } from "@/shared/file-icons";
 import type { Tab } from "@/modules/tabs";
-import { labelFor } from "@/modules/tabs/lib/tabLabel";
-import {
-  Files01Icon,
-  FolderTreeIcon,
-  Globe02Icon,
-  Settings01Icon,
-  TerminalIcon,
-} from "@hugeicons/core-free-icons";
+import { labelFor } from "@/modules/tabs";
+import { NotepadHeaderButton } from "@/modules/notepad";
+import Files01Icon from "@hugeicons/core-free-icons/Files01Icon";
+import FolderTreeIcon from "@hugeicons/core-free-icons/FolderTreeIcon";
+import Globe02Icon from "@hugeicons/core-free-icons/Globe02Icon";
+import Settings01Icon from "@hugeicons/core-free-icons/Settings01Icon";
+import TerminalIcon from "@hugeicons/core-free-icons/TerminalIcon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   loadRecentWebUrls,
@@ -41,7 +40,7 @@ import {
 
 type Props = {
   onToggleSidebar: () => void;
-  notepadSlotRef?: (node: HTMLDivElement | null) => void;
+  dockNotepad?: boolean;
   onOpenSettings: () => void;
   terminalPanelCollapsed: boolean;
   onToggleTerminalPanel: () => void;
@@ -80,6 +79,7 @@ function OpenFilePicker({
   onSelect: (id: number) => void;
 }) {
   const t = useT();
+  const iconsReady = useFileIconsReady();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -158,7 +158,7 @@ function OpenFilePicker({
                   />
                 ) : (
                   <img
-                    src={fileIconUrl(tab.title)}
+                    src={fileIconUrl(tab.title, iconsReady)}
                     alt=""
                     className="size-3.5 shrink-0 object-contain"
                   />
@@ -318,7 +318,7 @@ function WebUrlLauncher({
 
 export function Header({
   onToggleSidebar,
-  notepadSlotRef,
+  dockNotepad = false,
   onOpenSettings,
   terminalPanelCollapsed,
   onToggleTerminalPanel,
@@ -375,7 +375,7 @@ export function Header({
           >
             <HugeiconsIcon icon={FolderTreeIcon} size={16} strokeWidth={1.75} />
           </Button>
-          <div ref={notepadSlotRef} className="flex shrink-0 items-center" />
+          {dockNotepad && <NotepadHeaderButton />}
         </div>
 
         <div data-tauri-drag-region className="h-full min-w-0 flex-1" />

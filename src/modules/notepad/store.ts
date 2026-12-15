@@ -1,5 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
-import { LazyStore } from "@tauri-apps/plugin-store";
+import { createTauriLazyStore, isTauriRuntime } from "@/lib/tauriStore";
+import { appDbNotepadLoad, appDbNotepadSave } from "@/shared/ipc";
 import { create } from "zustand";
 import {
   createItem,
@@ -22,25 +22,15 @@ import {
 
 const STORE_PATH = "codev-notepad.json";
 const DATA_KEY = "notepad";
-const store = new LazyStore(STORE_PATH, { defaults: {}, autoSave: false });
+const store = createTauriLazyStore(STORE_PATH, { autoSave: false });
 let writes = Promise.resolve();
-
-function isTauriRuntime(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    Boolean(
-      (window as unknown as { __TAURI_INTERNALS__?: unknown })
-        .__TAURI_INTERNALS__,
-    )
-  );
-}
 
 function persist(pad: NotePad) {
   writes = writes
     .then(async () => {
       if (isTauriRuntime()) {
         try {
-          await invoke("app_db_notepad_save", { pad });
+          await appDbNotepadSave(pad);
           return;
         } catch (error) {
           console.warn("SQLite 保存记事本失败，回落到文件存储", error);
@@ -54,6 +44,9 @@ function persist(pad: NotePad) {
 
 type NotePadState = NotePad & {
   ready: boolean;
+  panelOpen: boolean;
+  setPanelOpen: (open: boolean) => void;
+  togglePanelOpen: () => void;
   load: () => Promise<void>;
   addInbox: (text?: string) => string | null;
   addProject: (name: string) => string | null;
@@ -137,13 +130,14 @@ function mapItems(
 export const useNotePad = create<NotePadState>((set, get) => ({
   ...emptyNotePad(),
   ready: false,
+  panelOpen: false,
+  setPanelOpen: (panelOpen) => set({ panelOpen }),
+  togglePanelOpen: () => set((state) => ({ panelOpen: !state.panelOpen })),
   load: async () => {
     if (get().ready) return;
     if (isTauriRuntime()) {
       try {
-        const fromDb = await invoke<{ projects?: unknown[] }>(
-          "app_db_notepad_load",
-        );
+        const fromDb = await appDbNotepadLoad<{ projects?: unknown[] }>();
         if (Array.isArray(fromDb?.projects) && fromDb.projects.length > 0) {
           set({ ...normalizeNotePad(fromDb), ready: true });
           return;
@@ -151,7 +145,7 @@ export const useNotePad = create<NotePadState>((set, get) => ({
         const legacy = await store.get<unknown>(DATA_KEY).catch(() => null);
         if (legacy) {
           const normalized = normalizeNotePad(legacy);
-          await invoke("app_db_notepad_save", { pad: normalized });
+          await appDbNotepadSave(normalized);
           set({ ...normalized, ready: true });
           return;
         }

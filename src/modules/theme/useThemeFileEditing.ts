@@ -1,7 +1,7 @@
 import { type RefObject, useEffect } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { fsReadFile } from "@/shared/ipc";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { setThemeId as persistThemeId } from "@/modules/settings/store";
+import { setThemeId as persistThemeId } from "@/modules/settings";
 import type { Tab } from "@/modules/tabs";
 import { currentWorkspaceEnv } from "@/modules/workspace";
 import { listCustomThemes, saveCustomTheme } from "./customThemes";
@@ -35,10 +35,10 @@ export function useThemeFileEditing({ tabsRef, openFileTab }: Params) {
           if (!isThemeFilePath(event.payload.path)) return;
           void (async () => {
             try {
-              const res = await invoke<{ kind: string; content?: string }>(
-                "fs_read_file",
-                { path: event.payload.path, workspace: currentWorkspaceEnv() },
-              );
+              const res = await fsReadFile({
+                path: event.payload.path,
+                workspace: currentWorkspaceEnv(),
+              });
               if (res.kind !== "text" || typeof res.content !== "string")
                 return;
               const parsed = parseThemeFile(res.content);

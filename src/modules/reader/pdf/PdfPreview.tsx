@@ -6,15 +6,13 @@ import {
   useRef,
   useState,
 } from "react";
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, fsAllowAsset } from "@/shared/ipc";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  ExternalLinkIcon,
-  FitToScreenIcon,
-  Search01Icon,
-} from "@hugeicons/core-free-icons";
-import type { EditorPaneHandle } from "@/modules/editor/EditorPane";
+import ExternalLinkIcon from "@hugeicons/core-free-icons/ExternalLinkIcon";
+import FitToScreenIcon from "@hugeicons/core-free-icons/FitToScreenIcon";
+import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
+import type { EditorPaneHandle } from "@/shared/text-search";
 import { bindFileScroll } from "../fileScroll";
 import { createPdfSearchSession } from "./pdfSearch";
 import { mountPdf, type PdfRuntime } from "./pdfRuntime";
@@ -56,7 +54,7 @@ export const PdfPreview = memo(
         pages: viewer,
         search,
         source: async () => {
-          await invoke("fs_allow_asset", { path });
+          await fsAllowAsset({ path });
           return convertFileSrc(path);
         },
         onReady: setPages,
