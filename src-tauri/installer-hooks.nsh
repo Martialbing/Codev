@@ -2,6 +2,40 @@
 ; HKCU matches installer currentUser scope. %V = clicked path.
 ; NoWorkingDirectory keeps Explorer from overriding %V (System32 on Drive).
 
+!define CODEV_CLOSE_SCRIPT "${__FILEDIR__}\installer-close.ps1"
+
+; Never kill by basename: the dev build may also be called codev.exe.
+!macroundef CheckIfAppIsRunning
+!macro CheckIfAppIsRunning executableName productName
+  nsis_tauri_utils::FindProcessCurrentUser "${executableName}"
+  Pop $R0
+  ${If} $R0 = 0
+    InitPluginsDir
+    File "/oname=$PLUGINSDIR\installer-close.ps1" "${CODEV_CLOSE_SCRIPT}"
+    ; The NSIS stub is 32-bit. Its redirected PowerShell cannot read x64 Process.Path.
+    StrCpy $R2 "$SYSDIR"
+    ${If} ${RunningX64}
+      StrCpy $R2 "$WINDIR\Sysnative"
+    ${EndIf}
+    nsExec::ExecToStack '"$R2\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\installer-close.ps1" -TargetExe "$INSTDIR\${executableName}"'
+    Pop $R0
+    Pop $R1
+    ${If} $R0 != "0"
+      ${If} $R0 != "2"
+        MessageBox MB_ICONSTOP "Could not close $INSTDIR\${executableName}. No files have been replaced." /SD IDOK
+      ${EndIf}
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; Do not block setup or uninstall on a slow Explorer shell extension.
+!macroundef UPDATEFILEASSOC
+!macro UPDATEFILEASSOC
+  System::Call "shell32::SHChangeNotify(i,i,i,i) (${SHCNE_ASSOCCHANGED}, 0, 0, 0)"
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   ; Recreate the current verbs so Explorer drops a cached icon value.
   DeleteRegKey HKCU "Software\Classes\Directory\shell\OpenInCodev"

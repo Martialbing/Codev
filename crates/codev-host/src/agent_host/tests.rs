@@ -17,7 +17,7 @@ fn test_host(dir: &TempDir) -> Arc<Host> {
     Host::open(dir.path().join("host"), dir.path().join("web")).expect("open host")
 }
 
-fn attach_runtime(host: &Arc<Host>, sid: &str, wire: Wire) -> (Arc<Runtime>, std::sync::mpsc::Receiver<serde_json::Value>) {
+pub(super) fn attach_runtime(host: &Arc<Host>, sid: &str, wire: Wire) -> (Arc<Runtime>, std::sync::mpsc::Receiver<serde_json::Value>) {
     let (bridge, rx) = Bridge::for_test(wire);
     let driver_state = if wire == Wire::Pi {
         super::coordinator::DriverRuntimeState::Pi(super::coordinator::PiRuntimeState {
@@ -37,6 +37,7 @@ fn attach_runtime(host: &Arc<Host>, sid: &str, wire: Wire) -> (Arc<Runtime>, std
         })
     };
     let runtime = Arc::new(Runtime {
+        references: host.references.runtime(&mut Vec::new()),
         instance: "inst-1".into(),
         bridge,
         native_id: Mutex::new(Some("native-1".into())),
@@ -1321,7 +1322,7 @@ async fn antigravity_disables_official_login_and_strips_legacy_desktop_sessions(
 }
 
 #[tokio::test]
-async fn chat_workspace_uses_lazy_isolated_dir_retires_on_discard_and_gcs_orphans() {
+async fn chat_workspace_keeps_files_after_discard_and_delete() {
     let dir = TempDir::new().expect("tmp");
     let host = test_host(&dir);
     let desktop = Principal { id: "desktop".into(), desktop: true };
@@ -1349,8 +1350,10 @@ async fn chat_workspace_uses_lazy_isolated_dir_retires_on_discard_and_gcs_orphan
     assert!(ws.cwd.contains("chat-sessions"));
     assert!(!std::path::Path::new(&ws.cwd).exists(), "scratch dir must be lazy until runtime starts");
 
-    // 2. Discarding the empty chat session removes both the session and its hidden chat workspace + dir
+    // Discard retires the workspace record, never the user's files.
     std::fs::create_dir_all(&ws.cwd).unwrap();
+    let draft = std::path::Path::new(&ws.cwd).join("draft.txt");
+    std::fs::write(&draft, "draft").unwrap();
     host.dispatch(
         &desktop,
         Command {
@@ -1365,21 +1368,15 @@ async fn chat_workspace_uses_lazy_isolated_dir_retires_on_discard_and_gcs_orphan
     .unwrap();
     assert!(host.view(&sid).is_err());
     assert!(!lock(&host.state).workspaces.contains_key(&wid));
-    assert!(!std::path::Path::new(&ws.cwd).exists());
+    assert_eq!(std::fs::read_to_string(&draft).unwrap(), "draft");
 
-    // 3. gc_orphan_chat_dirs keeps live chat dirs and removes stale unreferenced dirs
+    // Explicit deletion also preserves the working directory and its contents.
     let live = host.create_chat_session("acp:antigravity", "Live Chat").unwrap();
     let live_wid = host.view(&live).unwrap().binding.workspace_id;
     let live_cwd = lock(&host.state).workspaces.get(&live_wid).unwrap().cwd.clone();
     std::fs::create_dir_all(&live_cwd).unwrap();
-    let orphan_dir = host.chat_sessions_root().join("2026-01-01").join("orphan-chat");
-    std::fs::create_dir_all(&orphan_dir).unwrap();
-
-    host.gc_orphan_chat_dirs(std::time::Duration::ZERO);
-    assert!(std::path::Path::new(&live_cwd).exists());
-    assert!(!orphan_dir.exists());
-
-    // 4. session.delete removes an existing chat session and retires its workspace + scratch dir
+    let output = std::path::Path::new(&live_cwd).join("output.txt");
+    std::fs::write(&output, "keep").unwrap();
     host.dispatch(
         &desktop,
         Command {
@@ -1394,7 +1391,7 @@ async fn chat_workspace_uses_lazy_isolated_dir_retires_on_discard_and_gcs_orphan
     .unwrap();
     assert!(host.view(&live).is_err());
     assert!(!lock(&host.state).workspaces.contains_key(&live_wid));
-    assert!(!std::path::Path::new(&live_cwd).exists());
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "keep");
 }
 
 #[tokio::test]
@@ -1547,12 +1544,14 @@ async fn pi_rust_isolates_profile_dir_one_way_syncs_models_and_disables_login() 
 
     let (untrusted_args, untrusted_env) =
         super::pi_rust::launch_args(data, &binding, &cwd, false).unwrap();
-    for flag in super::pi_rust_install::ISOLATED_FLAGS {
+    for flag in ["--no-approve", "--no-extensions", "--no-mcp", "--no-prompt-templates", "--no-themes"] {
         assert!(
             untrusted_args.iter().any(|arg| arg == flag),
             "missing isolated flag {flag}"
         );
     }
+    assert!(!untrusted_args.iter().any(|arg| arg == "--no-skills"));
+    assert!(!untrusted_args.iter().any(|arg| arg == "builtin:mcp"));
     assert_eq!(
         untrusted_env
             .iter()
@@ -1561,10 +1560,21 @@ async fn pi_rust_isolates_profile_dir_one_way_syncs_models_and_disables_login() 
         Some(expected_profile.as_str())
     );
 
+    std::fs::write(profile.join("mcp.json"), "{\"mcpServers\":{}}\n").unwrap();
+    let (mcp_args, _) = super::pi_rust::launch_args(data, &binding, &cwd, false).unwrap();
+    assert!(mcp_args.iter().any(|arg| arg == "--no-approve"));
+    assert!(mcp_args.iter().any(|arg| arg == "--no-extensions"));
+    assert!(!mcp_args.iter().any(|arg| arg == "--no-skills"));
+    assert!(!mcp_args.iter().any(|arg| arg == "--no-mcp"));
+    assert!(mcp_args.windows(2).any(|pair| pair == ["-e", "builtin:mcp"]));
+    std::fs::remove_file(profile.join("mcp.json")).unwrap();
+
     let (trusted_args, trusted_env) =
         super::pi_rust::launch_args(data, &binding, &cwd, true).unwrap();
     assert!(trusted_args.iter().any(|arg| arg == "--approve"));
     assert!(!trusted_args.iter().any(|arg| arg == "--no-extensions"));
+    assert!(!trusted_args.iter().any(|arg| arg == "--no-skills"));
+    assert!(!trusted_args.iter().any(|arg| arg == "--no-mcp"));
     assert_eq!(
         trusted_env
             .iter()
@@ -1961,7 +1971,7 @@ async fn acp_offline_sessions_prefill_models_and_thinking_and_accept_offline_sel
 
 #[tokio::test]
 async fn antigravity_supports_whole_session_fork_and_rejects_partial_entry_or_empty_sessions() {
-    assert!(super::adapter::HarnessAdapter::Antigravity.supports_native_fork());
+    assert!(super::driver::driver_for("acp:antigravity").supports_native_fork());
     assert!(super::registry::baseline_capabilities("acp:antigravity", "acp").supports_fork);
 
     let dir = TempDir::new().unwrap();
@@ -2378,7 +2388,7 @@ async fn pi_manual_compact_allows_queuing_without_blocking_and_auto_dispatches_o
                         let _ = tx.send(req_id.clone());
                     }
                     let _ = rx_release_compact.recv();
-                    responder.resolve_test(&req_id, Ok(json!({"compacted": true})));
+                    responder.resolve_test(&req_id, Ok(json!({"tokensBefore":800,"estimatedTokensAfter":120})));
                 }
                 "get_state" => responder.resolve_test(&req_id, Ok(json!({"isStreaming": false, "isCompacting": false, "model": {"provider": "openai", "id": "gpt-5", "name": "GPT-5"}}))),
                 "get_available_models" => responder.resolve_test(&req_id, Ok(json!({"models": [{"provider": "openai", "id": "gpt-5", "name": "GPT-5"}]}))),
@@ -2444,7 +2454,10 @@ async fn pi_manual_compact_allows_queuing_without_blocking_and_auto_dispatches_o
     assert_eq!(host.view(&sid).unwrap().queue.len(), 1);
     assert!(!host.view(&sid).unwrap().queue_paused);
 
-    // Complete compaction; queued prompt must auto-dispatch immediately.
+    // Pi Rust emits compaction_end before returning the manual RPC response.
+    host.handle_frame(&sid, &runtime, json!({"type":"compaction_end", "reason":"manual", "result":{"estimatedTokensAfter":120}}));
+    assert_eq!(host.view(&sid).unwrap().state, "compacting");
+    assert_eq!(host.view(&sid).unwrap().queue.len(), 1);
     tx_release_compact.send(()).unwrap();
     compact_task.await.unwrap().expect("compact should succeed");
 
@@ -2453,6 +2466,46 @@ async fn pi_manual_compact_allows_queuing_without_blocking_and_auto_dispatches_o
         .expect("queued prompt should auto-dispatch after manual compact finishes")
         .expect("prompt text");
     assert_eq!(dispatched, "run-after-compact");
+    let view = host.view(&sid).unwrap();
+    assert_eq!(view.context["tokens"], 120);
+    assert_eq!(view.messages.iter().filter(|m| m.text == dispatched).count(), 1);
+}
+
+#[tokio::test]
+async fn pi_queue_steer_projects_until_native_echo_and_restores_rejected_item() {
+    let dir = TempDir::new().unwrap();
+    let host = test_host(&dir);
+    let ws = host.workspace(&dir.path().to_string_lossy()).unwrap();
+    let sid = host.create(&ws.id, "pi", "queue").unwrap();
+    let (runtime, rx) = attach_runtime(&host, &sid, Wire::Pi);
+    host.handle_frame(&sid, &runtime, json!({"type":"agent_start"}));
+    for fail in [false, true] {
+        host.accept_prompt(&sid, json!({"queue":true,"text":"next"})).unwrap();
+        let item = host.view(&sid).unwrap().queue[0].clone();
+        let send = host.steer_pi(&sid, &runtime, &item, true);
+        let respond = async {
+            tokio::task::yield_now().await;
+            let req = rx.try_recv().unwrap();
+            let view = host.view(&sid).unwrap();
+            assert!(view.queue.is_empty());
+            assert_eq!(view.messages.last().unwrap().id, item["id"]);
+            runtime.bridge.resolve_test(req["id"].as_str().unwrap(), if fail {
+                Err("rejected".into())
+            } else { Ok(json!({"disposition":"queued"})) });
+        };
+        let (result, _) = tokio::join!(biased; send, respond);
+        assert_eq!(result.is_err(), fail);
+        if fail {
+            assert_eq!(host.view(&sid).unwrap().queue, vec![item]);
+        } else {
+            host.handle_frame(&sid, &runtime, json!({"type":"queue_update","steering":["next"]}));
+            assert_eq!(host.view(&sid).unwrap().messages[0].status, "queued");
+            host.handle_frame(&sid, &runtime, json!({"type":"message_end","message":{"role":"user","content":"next"}}));
+        }
+        let messages = host.view(&sid).unwrap().messages;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].raw_kind, "confirmed_user");
+    }
 }
 
 #[tokio::test]
@@ -2647,7 +2700,7 @@ async fn remote_config_persists_across_host_reopen_and_resets_via_command() {
 #[tokio::test]
 async fn workspace_remove_preserves_metadata_recovers_pi_rust_across_deployments_and_delete_hides_uniformly() {
     let tmp = TempDir::new().unwrap();
-    let repo = tmp.path().join("teague-life-dev");
+    let repo = tmp.path().join("example-project");
     std::fs::create_dir_all(&repo).unwrap();
 
     let installed_dir = tmp.path().join("app.teague.codev");

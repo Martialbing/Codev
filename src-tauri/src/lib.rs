@@ -1,4 +1,6 @@
 pub mod modules;
+mod window_activation;
+use window_activation::show_main_window;
 #[cfg(target_os = "windows")]
 mod window_material;
 
@@ -165,6 +167,8 @@ fn keep_main_webview_on_minimize(
                     minimized || too_small
                 );
                 if minimized {
+                    #[cfg(windows)]
+                    modules::browser::pointer::hide_all(window.app_handle());
                     for (child_label, child_webview) in window.app_handle().webviews() {
                         if child_label.starts_with("web-child-") {
                             let _ = child_webview.hide();
@@ -206,6 +210,8 @@ fn keep_main_webview_on_minimize(
                 restore_web_children(true);
             }
             tauri::WindowEvent::Moved(_) => {
+                #[cfg(windows)]
+                modules::browser::pointer::hide_all(window.app_handle());
                 if window.is_minimized().unwrap_or(false) {
                     return;
                 }
@@ -544,26 +550,12 @@ fn queue_open_target(app: &tauri::AppHandle, target: LaunchTarget) {
             .expect("PendingOpenTargets mutex poisoned")
             .push(payload);
     }
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.show();
-        let _ = main.set_focus();
-    }
+    show_main_window(app);
     let _ = app.emit("codev:open-target", ());
-}
-
-fn show_main_window(app: &tauri::AppHandle) {
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.show();
-        let _ = main.unminimize();
-        let _ = main.set_focus();
-    }
 }
 
 pub(crate) fn shutdown_app_states(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<agent_host::AgentHostState>() {
-        state.shutdown();
-    }
-    if let Some(state) = app.try_state::<pty::PtyState>() {
         state.shutdown();
     }
     if let Some(state) = app.try_state::<fs::watch::FsWatchState>() {
@@ -714,6 +706,11 @@ async fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let launch = parse_launch_target();
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "windows")]
+    if launch.dir.is_some() || !launch.files.is_empty() {
+        window_activation::allow_existing_instance_foreground(&context.config().identifier);
+    }
     let cli_dir = launch.dir.clone();
     workspace::init_launch_cwd(cli_dir.as_deref());
 
@@ -764,7 +761,6 @@ pub fn run() {
             }
             Ok(())
         })
-        .manage(pty::PtyState::default())
         .manage(fs::watch::FsWatchState::default())
         .manage(fs::search::SearchState::default())
         .manage(fs::properties::PropertiesScanState::default())
@@ -774,6 +770,7 @@ pub fn run() {
         .manage(agent_host::AgentHostState::default())
         .manage(updater::UpdaterState::default())
         .manage(voice::VoiceState::default())
+        .manage(modules::browser::BrowserWindows::default())
         .manage(web::WebChildState::default())
         .manage(fs::grep::ContentSearchState::default())
         .manage(PendingOpenTargets::default())
@@ -869,6 +866,10 @@ pub fn run() {
             updater::updater_cancel_download,
             updater::updater_install_and_restart,
             web::web_probe_url,
+            modules::browser::browser_excerpt,
+            modules::browser::browser_tasks,
+            modules::browser::browser_control,
+            modules::browser::browser_tab_ready,
             web::web_child_sync,
             web::web_child_navigate,
             web::web_child_reload,
@@ -877,7 +878,7 @@ pub fn run() {
             web::web_child_prune,
             codev_quit,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|_app, event| {
             match event {

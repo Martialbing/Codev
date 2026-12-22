@@ -74,12 +74,11 @@ pub fn cleanup_previous_swap_backup() {
             let _ = fs::remove_file(backup);
         }
     }
+    #[cfg(target_os = "linux")]
     if let Ok(cache_root) = stage_cache_dir() {
-        for script_name in ["codev-apply-update.ps1", "codev-apply-update.sh"] {
-            let script = cache_root.join(script_name);
-            if script.exists() {
-                let _ = fs::remove_file(script);
-            }
+        let script = cache_root.join("codev-apply-update.sh");
+        if script.exists() {
+            let _ = fs::remove_file(script);
         }
     }
 }
@@ -184,7 +183,12 @@ pub fn load_verified_staged_manifest(
     expected_mode: InstallMode,
 ) -> Option<(StagedManifest, PathBuf)> {
     let cache_root = stage_cache_dir().ok()?;
-    load_verified_staged_manifest_in(&cache_root, current_version, expected_mode)
+    let (manifest, path) = load_verified_staged_manifest_in(&cache_root, current_version, expected_mode)?;
+    let feed = fs::read_to_string(path.with_file_name("signed-release.json")).ok()?;
+    if !super::feed::authorizes(&feed, &manifest) {
+        return None;
+    }
+    Some((manifest, path))
 }
 
 pub fn write_manifest(dir: &Path, manifest: &StagedManifest) -> Result<(), String> {
@@ -196,96 +200,11 @@ pub fn write_manifest(dir: &Path, manifest: &StagedManifest) -> Result<(), Strin
 }
 
 #[cfg(target_os = "windows")]
-const WINDOWS_SWAP_SCRIPT: &str = r#"param(
-  [Parameter(Mandatory=$true)][int]$CurrentPid,
-  [Parameter(Mandatory=$true)][string]$Mode,
-  [Parameter(Mandatory=$true)][string]$TargetExe,
-  [Parameter(Mandatory=$true)][string]$StagedFile,
-  [Parameter(Mandatory=$true)][string]$BackupExe
-)
+const WINDOWS_SWAP_SCRIPT: &str = concat!("\u{feff}", include_str!("apply-windows.ps1"));
 
-$ErrorActionPreference = 'Stop'
-$deadline = (Get-Date).AddSeconds(30)
-$exited = $false
-while ((Get-Date) -lt $deadline) {
-  if (-not (Get-Process -Id $CurrentPid -ErrorAction SilentlyContinue)) {
-    $exited = $true
-    break
-  }
-  Start-Sleep -Milliseconds 150
+pub fn install_error(staged: &Path) -> Option<String> {
+    fs::read_to_string(staged.with_file_name("install-error.txt")).ok()
 }
-if (-not $exited) {
-  exit 1
-}
-Start-Sleep -Milliseconds 200
-
-function Invoke-WithRetry {
-  param(
-    [Parameter(Mandatory=$true)][scriptblock]$Action,
-    [int]$Attempts = 20,
-    [int]$DelayMs = 250
-  )
-  for ($i = 1; $i -le $Attempts; $i++) {
-    try {
-      & $Action
-      return
-    } catch {
-      if ($i -eq $Attempts) { throw }
-      Start-Sleep -Milliseconds $DelayMs
-    }
-  }
-}
-
-try {
-  if ($Mode -eq 'portable') {
-    if (Test-Path -LiteralPath $BackupExe) {
-      Invoke-WithRetry -Action { Remove-Item -LiteralPath $BackupExe -Force }
-    }
-    $targetDir = Split-Path -Parent $TargetExe
-    $tempTarget = Join-Path $targetDir ((Split-Path -Leaf $TargetExe) + '.new')
-    if (Test-Path -LiteralPath $tempTarget) {
-      Remove-Item -LiteralPath $tempTarget -Force -ErrorAction SilentlyContinue
-    }
-    # Copy onto the target volume first so the final swap is a same-volume rename.
-    Copy-Item -LiteralPath $StagedFile -Destination $tempTarget -Force
-
-    $movedOld = $false
-    try {
-      if (Test-Path -LiteralPath $TargetExe) {
-        Invoke-WithRetry -Action { Move-Item -LiteralPath $TargetExe -Destination $BackupExe -Force }
-        $movedOld = $true
-      }
-      Invoke-WithRetry -Action { Move-Item -LiteralPath $tempTarget -Destination $TargetExe -Force }
-      Remove-Item -LiteralPath $StagedFile -Force -ErrorAction SilentlyContinue
-    } catch {
-      if (Test-Path -LiteralPath $tempTarget) {
-        Remove-Item -LiteralPath $tempTarget -Force -ErrorAction SilentlyContinue
-      }
-      if ($movedOld -and (Test-Path -LiteralPath $BackupExe)) {
-        if (Test-Path -LiteralPath $TargetExe) {
-          Remove-Item -LiteralPath $TargetExe -Force -ErrorAction SilentlyContinue
-        }
-        Move-Item -LiteralPath $BackupExe -Destination $TargetExe -Force -ErrorAction SilentlyContinue
-      }
-      throw
-    }
-    if (Test-Path -LiteralPath $BackupExe) {
-      Remove-Item -LiteralPath $BackupExe -Force -ErrorAction SilentlyContinue
-    }
-    Start-Process -FilePath $TargetExe | Out-Null
-  } elseif ($Mode -eq 'nsis') {
-    $proc = Start-Process -FilePath $StagedFile -ArgumentList '/S' -PassThru -Wait
-    if ($proc.ExitCode -ne 0) {
-      Start-Process -FilePath $StagedFile -Wait | Out-Null
-    }
-    if (Test-Path -LiteralPath $TargetExe) {
-      Start-Process -FilePath $TargetExe | Out-Null
-    }
-  }
-} finally {
-  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-}
-"#;
 
 #[cfg(target_os = "linux")]
 const LINUX_SWAP_SCRIPT: &str = r#"#!/bin/sh
@@ -327,9 +246,55 @@ fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
+/// Wait for the actual script, not just CreateProcess. If the caller drops the
+/// pipe or times out, the helper must not install anything on a later exit.
+#[cfg(windows)]
+fn start_windows_helper(mut command: std::process::Command) -> Result<(), String> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::windows::process::CommandExt,
+        process::Stdio,
+        sync::mpsc,
+        time::Duration,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+    };
+
+    // DETACHED_PROCESS breaks Windows PowerShell 5.1 even when spawn succeeds.
+    let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut helper = command
+        .creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+        .or_else(|_| command.creation_flags(flags).spawn())
+        .map_err(|e| format!("启动更新助手失败：{e}"))?;
+    let output = helper.stdout.take().expect("piped updater stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let ready = BufReader::new(output).read_line(&mut line).is_ok() && line.trim() == "READY";
+        let _ = tx.send(ready);
+    });
+    match rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(true) => helper
+            .stdin
+            .take()
+            .expect("piped updater stdin")
+            .write_all(b"APPLY\r\n")
+            .map_err(|e| format!("更新助手交接失败：{e}")),
+        Ok(false) => Err("更新助手未就绪，Codev 已保留运行。请检查 PowerShell 是否可用。".into()),
+        Err(_) => Err("更新助手启动超时，已取消本次更新。".into()),
+    }
+}
+
 pub fn spawn_in_place_update(
     mode: InstallMode,
     staged_file: &Path,
+    _target_version: &str,
     current_pid: u32,
 ) -> Result<(), String> {
     if cfg!(debug_assertions) {
@@ -342,23 +307,15 @@ pub fn spawn_in_place_update(
         return Err("本地预下载安装包已丢失，请重新下载".to_string());
     }
 
-    let cache_root = stage_cache_dir()?;
-
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        use std::process::Stdio;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-
         let current_exe = strip_windows_verbatim_prefix(
             &std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?,
         );
         let staged_clean = strip_windows_verbatim_prefix(staged_file);
-        let backup_exe = backup_exe_path(&current_exe);
-        let script_path = strip_windows_verbatim_prefix(&cache_root.join("codev-apply-update.ps1"));
+        let script_path = staged_clean.with_file_name("codev-apply-update.ps1");
+        fs::write(staged_clean.with_file_name("install-error.txt"), "上次更新未完成，请检查安装窗口后手动重试。")
+            .map_err(|e| format!("无法记录更新状态：{e}"))?;
         fs::write(&script_path, WINDOWS_SWAP_SCRIPT)
             .map_err(|e| format!("写入更新脚本失败：{e}"))?;
 
@@ -368,39 +325,25 @@ pub fn spawn_in_place_update(
             _ => return Err("不支持的 Windows 安装模式".to_string()),
         };
 
-        let base_flags = CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
-        let build_cmd = |flags: u32| {
-            let mut cmd = std::process::Command::new("powershell.exe");
-            cmd.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-File",
-            ])
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
             .arg(&script_path)
             .args(["-CurrentPid", &current_pid.to_string(), "-Mode", mode_arg])
             .arg("-TargetExe")
             .arg(&current_exe)
             .arg("-StagedFile")
             .arg(&staged_clean)
-            .arg("-BackupExe")
-            .arg(&backup_exe)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(flags);
-            cmd
-        };
-
-        build_cmd(base_flags | CREATE_BREAKAWAY_FROM_JOB)
-            .spawn()
-            .or_else(|_| build_cmd(base_flags).spawn())
-            .map_err(|e| format!("启动更新助手失败：{e}"))?;
-
-        Ok(())
+            .arg("-TargetVersion")
+            .arg(_target_version);
+        start_windows_helper(cmd)
     }
 
     #[cfg(target_os = "linux")]
@@ -410,7 +353,7 @@ pub fn spawn_in_place_update(
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
             .ok_or_else(|| "未检测到 APPIMAGE 环境变量".to_string())?;
-        let script_path = cache_root.join("codev-apply-update.sh");
+        let script_path = stage_cache_dir()?.join("codev-apply-update.sh");
         fs::write(&script_path, LINUX_SWAP_SCRIPT)
             .map_err(|e| format!("写入更新脚本失败：{e}"))?;
 
@@ -427,7 +370,7 @@ pub fn spawn_in_place_update(
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = (cache_root, current_pid);
+        let _ = current_pid;
         Err("当前平台不支持自动原地更新".to_string())
     }
 }
@@ -435,6 +378,28 @@ pub fn spawn_in_place_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_must_acknowledge_before_parent_exits() {
+        let mut empty = std::process::Command::new("powershell.exe");
+        empty.args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"]);
+        assert!(start_windows_helper(empty).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.current_dir(dir.path()).args([
+            "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+            "[Console]::Out.WriteLine('READY'); if ([Console]::In.ReadLine() -eq 'APPLY') { [IO.File]::WriteAllText('marker', 'applied') }",
+        ]);
+        start_windows_helper(cmd).unwrap();
+        for _ in 0..100 {
+            if fs::read_to_string(&marker).as_deref().ok() == Some("applied") { return; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("helper never received APPLY");
+    }
 
     #[test]
     fn sanitize_asset_filename_rejects_traversal() {

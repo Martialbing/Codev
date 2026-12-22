@@ -6,6 +6,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
+import { confirmDialog } from "@/lib/confirmDialog";
 import { cn } from "@/lib/utils";
 import { usePreferencesStore } from "@/modules/settings";
 import { VoiceSettingsPanel } from "@/modules/voice";
@@ -16,8 +17,8 @@ import {
   SettingSectionHeader,
 } from "@/shared/ui-primitives";
 import { useWorkspaceOrganization } from "@/shared/workspace-org";
-import Settings01Icon from "@hugeicons/core-free-icons/Settings01Icon";
-import { HugeiconsIcon } from "@hugeicons/react";
+import { AgentSettingsNavigation, AgentSettingsTabs, HARNESS_PANELS } from "./AgentSettingsNavigation";
+import { BrowserSettingsPanel } from "./BrowserSettingsPanel";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -67,18 +68,12 @@ type DocsInfo = {
 };
 
 type HarnessTab = "general" | "models" | "skills" | "plugins";
-type GeneralTab = "prefs" | "voice" | "remote";
-
-const HARNESS_PANELS = [
-  { id: "pi", label: "Pi" },
-  { id: "pi-rust", label: "Pi Rust" },
-  { id: "acp:codex", label: "Codex" },
-  { id: "acp:antigravity", label: "Antigravity" },
-] as const;
+type GeneralTab = "prefs" | "voice";
+type EvolutionTab = "remote" | "browser";
 
 const HARNESS_TABS: ReadonlyArray<readonly [HarnessTab, string]> = [
-  ["general", "通用"],
   ["models", "模型"],
+  ["general", "通用"],
   ["skills", "技能"],
   ["plugins", "插件"],
 ];
@@ -86,7 +81,11 @@ const HARNESS_TABS: ReadonlyArray<readonly [HarnessTab, string]> = [
 const GENERAL_TABS: ReadonlyArray<readonly [GeneralTab, string]> = [
   ["prefs", "偏好"],
   ["voice", "语音"],
-  ["remote", "手机连接"],
+];
+
+const EVOLUTION_TABS: ReadonlyArray<readonly [EvolutionTab, string]> = [
+  ["remote", "远程连接"],
+  ["browser", "浏览器"],
 ];
 
 export function AgentSettings({
@@ -102,10 +101,11 @@ export function AgentSettings({
   const quickHarnesses = useAgentStore((s) => s.quickHarnesses);
   const setQuickHarnesses = useAgentStore((s) => s.setQuickHarnesses);
   const [panel, setPanel] = useState<string>(initialPanel);
-  const [piTab, setPiTab] = useState<HarnessTab>("general");
+  const [piTab, setPiTab] = useState<HarnessTab>("models");
   const [generalTab, setGeneralTab] = useState<GeneralTab>("prefs");
+  const [evolutionTab, setEvolutionTab] = useState<EvolutionTab>("remote");
   const [acpTabs, setAcpTabs] = useState<Record<string, HarnessTab>>({});
-  const [modelsOpened, setModelsOpened] = useState(false);
+  const [modelsOpened, setModelsOpened] = useState(initialPanel === "pi");
   const [modelsDirty, setModelsDirty] = useState(false);
   const [acpModelsDirty, setAcpModelsDirty] = useState(false);
   const [voiceOpened, setVoiceOpened] = useState(false);
@@ -229,7 +229,7 @@ export function AgentSettings({
     void loadDocs();
   }, [open, refresh, loadDocs]);
 
-  const inRemoteTab = open && panel === "general" && generalTab === "remote";
+  const inRemoteTab = open && panel === "evolution" && evolutionTab === "remote";
 
   useEffect(() => {
     if (!open) return;
@@ -285,7 +285,7 @@ export function AgentSettings({
     }
   };
 
-  const close = () => {
+  const close = async () => {
     const docsDirty =
       docsInfo &&
       (piAppendDraft !== docsInfo.piAppendSystem ||
@@ -294,7 +294,10 @@ export function AgentSettings({
         antigravityAgentsDraft !== docsInfo.antigravityAgents);
     if (
       (modelsDirty || acpModelsDirty || voiceDirty || docsDirty) &&
-      !window.confirm("有未保存的设置，确定关闭？")
+      !(await confirmDialog("有未保存的设置，确定关闭？", {
+        title: "未保存的更改",
+        kind: "warning",
+      }))
     )
       return;
     setModelsDirty(false);
@@ -324,13 +327,9 @@ export function AgentSettings({
     }
   };
 
-  const isHarnessPanel =
-    panel === "pi" ||
-    panel === "pi-rust" ||
-    panel === "acp:codex" ||
-    panel === "acp:antigravity";
+  const isHarnessPanel = HARNESS_PANELS.some(({ id }) => id === panel);
   const activeTab: HarnessTab =
-    panel === "pi" ? piTab : (acpTabs[panel] ?? "general");
+    panel === "pi" ? piTab : (acpTabs[panel] ?? "models");
   const showPiModels = panel === "pi" && activeTab === "models";
 
   const headerInfo = (() => {
@@ -351,22 +350,20 @@ export function AgentSettings({
           subtitle: "Google Antigravity CLI (ACP)",
         };
       case "general":
-        return {
-          title: "通用设置",
-          subtitle: "桌面通知、语音配置与手机连接",
-        };
+        return { title: "通用设置", subtitle: "桌面通知、项目外观与语音配置" };
+      case "evolution":
+        return { title: "无限进化", subtitle: "远程连接与浏览器协作" };
       default:
         return { title: "Agent 设置", subtitle: "" };
     }
   })();
 
   const activeDevices = devices.devices.filter((d) => !d.revoked);
-
   return (
     <Dialog
       open={open}
       onOpenChange={(value) => {
-        if (!value) close();
+        if (!value) void close();
       }}
     >
       <DialogContent className="agent-settings-dialog sm:max-w-5xl">
@@ -375,148 +372,41 @@ export function AgentSettings({
           配置代理、项目和工作区。
         </DialogDescription>
         <div className="agent-settings-layout">
-          <nav
-            className="agent-settings-nav reader-scrollbar"
-            aria-label="Agent 设置导航"
-          >
-            <div className="agent-settings-brand">
-              <h2>Agent 设置</h2>
-              <p>代理 · 工作区</p>
-            </div>
-
-            <div className="agent-settings-nav-section">
-              <span className="agent-settings-nav-label">代理</span>
-              {HARNESS_PANELS.map(({ id, label }) => {
-                const selected = panel === id;
-                const diag = diagnoses[id];
-                return (
-                  <Button
-                    key={id}
-                    size="sm"
-                    variant={selected ? "secondary" : "ghost"}
-                    className={cn(
-                      "w-full justify-start gap-2 px-2.5 text-xs",
-                      selected
-                        ? "font-medium text-foreground"
-                        : "text-muted-foreground",
-                    )}
-                    onClick={() => setPanel(id)}
-                  >
-                    <HarnessIcon harnessId={id} size={15} />
-                    <span className="flex-1 truncate text-left">{label}</span>
-                    {diag && (
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "size-1.5 shrink-0 rounded-full",
-                          verdictMeta(diag).dot,
-                        )}
-                      />
-                    )}
-                  </Button>
-                );
-              })}
-            </div>
-
-            <div className="agent-settings-nav-section">
-              <span className="agent-settings-nav-label">工作区</span>
-              <Button
-                size="sm"
-                variant={panel === "general" ? "secondary" : "ghost"}
-                className={cn(
-                  "w-full justify-start gap-2 px-2.5 text-xs",
-                  panel === "general"
-                    ? "font-medium text-foreground"
-                    : "text-muted-foreground",
-                )}
-                onClick={() => {
-                  setPanel("general");
-                  setVoiceOpened(true);
-                }}
-              >
-                <HugeiconsIcon icon={Settings01Icon} size={15} />
-                <span className="flex-1 truncate text-left">通用</span>
-                {remote.enabled && (
-                  <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
-                )}
-              </Button>
-            </div>
-          </nav>
+          <AgentSettingsNavigation
+            panel={panel}
+            diagnoses={diagnoses}
+            remoteEnabled={remote.enabled}
+            onSelect={(id) => {
+              if (id === "pi") setModelsOpened(true);
+              if (id === "general") setVoiceOpened(true);
+              setPanel(id);
+            }}
+          />
 
           <div className="agent-settings-main">
             <header className="agent-settings-header">
               {isHarnessPanel && panel !== "pi-rust" && (
-                <div
-                  className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border/75 bg-muted/40 p-0.5"
-                  role="tablist"
-                  aria-label={`${headerInfo.title} 设置`}
-                >
-                  {HARNESS_TABS.map(([id, label]) => {
-                    const selected = activeTab === id;
-                    return (
-                      <Button
-                        key={id}
-                        role="tab"
-                        aria-selected={selected}
-                        size="xs"
-                        variant={selected ? "secondary" : "ghost"}
-                        className={cn(
-                          "px-2.5 text-xs",
-                          selected
-                            ? "font-medium shadow-xs"
-                            : "text-muted-foreground",
-                        )}
-                        onClick={() => {
-                          if (id === "models" && panel === "pi")
-                            setModelsOpened(true);
-                          if (panel === "pi") {
-                            setPiTab(id);
-                          } else {
-                            setAcpTabs((current) => ({
-                              ...current,
-                              [panel]: id,
-                            }));
-                          }
-                        }}
-                      >
-                        {label}
-                      </Button>
-                    );
-                  })}
-                </div>
+                <AgentSettingsTabs
+                  title={`${headerInfo.title} 设置`}
+                  tabs={HARNESS_TABS}
+                  value={activeTab}
+                  onSelect={(id) => {
+                    if (panel === "pi") setPiTab(id);
+                    else setAcpTabs((current) => ({ ...current, [panel]: id }));
+                  }}
+                />
               )}
-
               {panel === "general" && (
-                <div
-                  className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border/75 bg-muted/40 p-0.5"
-                  role="tablist"
-                  aria-label="通用设置"
-                >
-                  {GENERAL_TABS.map(([id, label]) => {
-                    const selected = generalTab === id;
-                    return (
-                      <Button
-                        key={id}
-                        role="tab"
-                        aria-selected={selected}
-                        size="xs"
-                        variant={selected ? "secondary" : "ghost"}
-                        className={cn(
-                          "px-2.5 text-xs",
-                          selected
-                            ? "font-medium shadow-xs"
-                            : "text-muted-foreground",
-                        )}
-                        onClick={() => {
-                          setGeneralTab(id);
-                          if (id === "voice") setVoiceOpened(true);
-                        }}
-                      >
-                        {label}
-                      </Button>
-                    );
-                  })}
-                </div>
+                <AgentSettingsTabs title={headerInfo.title} tabs={GENERAL_TABS}
+                  value={generalTab} onSelect={setGeneralTab} />
+              )}
+              {panel === "evolution" && (
+                <AgentSettingsTabs
+                  title={headerInfo.title}
+                  tabs={EVOLUTION_TABS}
+                  value={evolutionTab}
+                  onSelect={setEvolutionTab}
+                />
               )}
 
               <div className="flex min-w-0 items-center gap-2.5">
@@ -571,7 +461,7 @@ export function AgentSettings({
                 )}
 
                 {(panel === "acp:codex" || panel === "acp:antigravity") &&
-                  acpTabs[panel] === "models" && (
+                  activeTab === "models" && (
                     <HarnessModelsPanel
                       key={panel}
                       harnessId={panel}
@@ -683,10 +573,7 @@ export function AgentSettings({
                                 ),
                             };
                     const isVisible =
-                      panel === harness.id &&
-                      (harness.id === "pi"
-                        ? piTab === "general"
-                        : (acpTabs[harness.id] ?? "general") === "general");
+                      panel === harness.id && activeTab === "general";
                     if (!isVisible) return null;
                     return (
                       <div key={harness.id}>
@@ -830,7 +717,8 @@ export function AgentSettings({
                   </div>
                 )}
 
-                {panel === "general" && generalTab === "remote" && (
+                {panel === "evolution" && evolutionTab === "browser" && <BrowserSettingsPanel />}
+                {inRemoteTab && (
                   <RemoteSettingsPanel
                     remote={remote}
                     port={port}
@@ -882,19 +770,24 @@ export function AgentSettings({
                       }
                     }}
                     onReset={() => {
-                      if (
-                        !window.confirm(
-                          "确定停止手机连接服务并清空所有已配对设备与配置？",
-                        )
-                      )
-                        return;
-                      void act(HOST_OPS.hostRemoteReset).then((ok) => {
-                        if (!ok) return;
-                        setPair(null);
-                        setQr("");
-                        setAddress("");
-                        setPort("7331");
-                        toast.success("已清空远程连接配置");
+                      void confirmDialog(
+                        "确定停止远程连接服务并清空所有已配对设备与配置？",
+                        {
+                          title: "清空远程配置",
+                          kind: "warning",
+                          okLabel: "清空",
+                          cancelLabel: "取消",
+                        },
+                      ).then((confirmed) => {
+                        if (!confirmed) return;
+                        void act(HOST_OPS.hostRemoteReset).then((ok) => {
+                          if (!ok) return;
+                          setPair(null);
+                          setQr("");
+                          setAddress("");
+                          setPort("7331");
+                          toast.success("已清空远程连接配置");
+                        });
                       });
                     }}
                     onAct={act}

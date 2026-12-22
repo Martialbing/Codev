@@ -1,5 +1,7 @@
 pub mod apply;
 pub mod assets;
+mod feed;
+mod network;
 
 use apply::{
     compute_file_sha256, load_verified_staged_manifest, prune_old_staged_versions,
@@ -8,7 +10,7 @@ use apply::{
 };
 use assets::{
     current_exe_prefers_opaque, detect_current_install_mode, is_newer_version, normalize_version,
-    parse_sha256_checksum, select_release_asset_with_variant, validate_download_url, InstallMode,
+    select_release_asset_with_variant, validate_download_url, InstallMode,
     MatchedAsset, ReleaseAsset, UpdaterPhase, UpdaterSnapshot,
 };
 use sha2::{Digest, Sha256};
@@ -20,7 +22,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
-const CODEV_LATEST_API: &str = "https://api.github.com/repos/nicheerfeng/Codev/releases/latest";
 const UPDATER_EVENT: &str = "codev://updater-state";
 
 struct UpdaterInner {
@@ -103,6 +104,7 @@ fn hydrate_idle_from_disk(state: &UpdaterState, identifier: &str) -> UpdaterSnap
         None
     };
 
+    let install_error = staged.as_ref().and_then(|(_, path)| apply::install_error(path));
     let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     guard.snapshot.current_version = current;
     guard.snapshot.install_mode = mode;
@@ -111,6 +113,7 @@ fn hydrate_idle_from_disk(state: &UpdaterState, identifier: &str) -> UpdaterSnap
     if matches!(guard.snapshot.phase, UpdaterPhase::Idle) {
         if let Some((manifest, staged_path)) = staged {
             guard.snapshot.phase = UpdaterPhase::Ready;
+            guard.snapshot.error = install_error;
             guard.snapshot.latest_version = Some(manifest.version.clone());
             guard.snapshot.release_name = Some(format!("Codev v{}", manifest.version));
             guard.snapshot.asset_name = Some(manifest.asset_name);
@@ -124,15 +127,6 @@ fn hydrate_idle_from_disk(state: &UpdaterState, identifier: &str) -> UpdaterSnap
     guard.snapshot.clone()
 }
 
-fn format_notes(raw: Option<&str>) -> Option<String> {
-    let text = raw?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let cleaned = text.replace("\r\n", "\n");
-    Some(cleaned.trim().to_string())
-}
-
 struct ParsedLatestRelease {
     version: String,
     name: Option<String>,
@@ -142,124 +136,10 @@ struct ParsedLatestRelease {
     assets: Vec<ReleaseAsset>,
 }
 
-fn fetch_latest_github_release() -> Result<ParsedLatestRelease, String> {
-    let response = ureq::get(CODEV_LATEST_API)
-        .set("User-Agent", "Codev")
-        .set("Accept", "application/vnd.github+json")
-        .timeout(Duration::from_secs(12))
-        .call()
-        .map_err(|error| format!("检查更新失败：{error}"))?;
-    if response.status() >= 400 {
-        return Err(format!("GitHub 返回状态 {}", response.status()));
-    }
-    let payload: serde_json::Value = response
-        .into_json()
-        .map_err(|error| format!("解析发行信息失败：{error}"))?;
-    let raw_tag = payload
-        .get("tag_name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "GitHub 发行响应缺少 tag_name".to_string())?;
-    let version = normalize_version(raw_tag)
-        .ok_or_else(|| format!("未识别的版本格式：{raw_tag}"))?;
-
-    let mut assets = Vec::new();
-    if let Some(items) = payload.get("assets").and_then(serde_json::Value::as_array) {
-        for item in items {
-            let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            let Some(download_url) = item
-                .get("browser_download_url")
-                .and_then(serde_json::Value::as_str)
-            else {
-                continue;
-            };
-            let size = item.get("size").and_then(serde_json::Value::as_u64);
-            let digest = item
-                .get("digest")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string);
-            assets.push(ReleaseAsset {
-                name: name.to_string(),
-                download_url: download_url.to_string(),
-                size,
-                digest,
-            });
-        }
-    }
-
-    Ok(ParsedLatestRelease {
-        version,
-        name: payload
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        published_at: payload
-            .get("published_at")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        notes: format_notes(payload.get("body").and_then(serde_json::Value::as_str)),
-        release_url: payload
-            .get("html_url")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        assets,
-    })
-}
-
-fn get_following_validated_redirects(
-    initial_url: &str,
-    timeout: Duration,
-) -> Result<ureq::Response, String> {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(timeout)
-        .build();
-    let mut current_url = initial_url.to_string();
-    for _ in 0..8 {
-        validate_download_url(&current_url)?;
-        let response = agent
-            .get(&current_url)
-            .set("User-Agent", "Codev")
-            .call()
-            .map_err(|err| format!("下载请求失败：{err}"))?;
-        let status = response.status();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let location = response
-                .header("Location")
-                .ok_or_else(|| format!("下载重定向缺少 Location 头（HTTP {status}）"))?;
-            let next = url::Url::parse(&current_url)
-                .and_then(|base| base.join(location))
-                .map_err(|e| format!("解析重定向地址失败：{e}"))?;
-            current_url = next.to_string();
-            continue;
-        }
-        return Ok(response);
-    }
-    Err("更新包下载重定向次数过多".to_string())
-}
-
-fn resolve_checksum_for_asset(matched: &MatchedAsset) -> Option<String> {
-    if let Some(ref hex) = matched.expected_sha256 {
-        return Some(hex.clone());
-    }
-    let checksum_asset = matched.checksum_asset.as_ref()?;
-    let response =
-        get_following_validated_redirects(&checksum_asset.download_url, Duration::from_secs(12))
-            .ok()?;
-    if response.status() >= 400 {
-        return None;
-    }
-    let body = response.into_string().ok()?;
-    parse_sha256_checksum(&body, &matched.asset.name)
-}
-
 fn check_existing_staged_version(
     mode: InstallMode,
     version: &str,
-    expected_asset: &str,
+    matched: &MatchedAsset,
 ) -> Option<(PathBuf, StagedManifest)> {
     let cache_root = stage_cache_dir().ok()?;
     let dir = version_stage_dir(&cache_root, mode, version).ok()?;
@@ -267,12 +147,17 @@ fn check_existing_staged_version(
     let manifest = serde_json::from_str::<StagedManifest>(&manifest_raw).ok()?;
     if manifest.version != version
         || manifest.install_mode != mode
-        || manifest.asset_name != expected_asset
+        || manifest.asset_name != matched.asset.name
         || !manifest.sha256_verified
     {
         return None;
     }
-    let expected = manifest.sha256.as_ref()?;
+    // A release asset can be replaced without changing its filename or version.
+    let expected = matched.expected_sha256.as_ref()?;
+    if manifest.sha256.as_ref() != Some(expected) || manifest.file_name != matched.asset.name
+        || matched.asset.size != Some(manifest.total_bytes) {
+        return None;
+    }
     let safe = sanitize_asset_filename(&manifest.file_name).ok()?;
     let staged = dir.join(safe);
     let meta = fs::metadata(&staged).ok()?;
@@ -320,7 +205,7 @@ fn run_download_blocking(
         }
     };
 
-    let Some(expected_sha256) = resolve_checksum_for_asset(matched) else {
+    let Some(expected_sha256) = matched.expected_sha256.clone() else {
         return update_and_emit(app, state, |inner| {
             inner.snapshot.phase = UpdaterPhase::Error;
             inner.snapshot.error = Some(
@@ -350,7 +235,7 @@ fn run_download_blocking(
     let part_path = version_dir.join(format!("{safe_name}.part"));
     let final_path = version_dir.join(&safe_name);
 
-    let response = match get_following_validated_redirects(
+    let mut reader = match network::get(
         &matched.asset.download_url,
         Duration::from_secs(300),
     ) {
@@ -363,25 +248,7 @@ fn run_download_blocking(
         }
     };
 
-    if response.status() >= 400 {
-        let code = response.status();
-        return update_and_emit(app, state, |inner| {
-            inner.snapshot.phase = UpdaterPhase::Error;
-            inner.snapshot.error = Some(format!("下载服务器返回 {code}"));
-        });
-    }
-
-    if let Err(err) = validate_download_url(response.get_url()) {
-        return update_and_emit(app, state, |inner| {
-            inner.snapshot.phase = UpdaterPhase::Error;
-            inner.snapshot.error = Some(err);
-        });
-    }
-
-    let total_bytes = response
-        .header("Content-Length")
-        .and_then(|v| v.parse::<u64>().ok())
-        .or(total_hint);
+    let total_bytes = total_hint;
 
     let mut file = match fs::File::create(&part_path) {
         Ok(f) => f,
@@ -393,7 +260,6 @@ fn run_download_blocking(
         }
     };
 
-    let mut reader = response.into_reader();
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut downloaded: u64 = 0;
@@ -413,6 +279,14 @@ fn run_download_blocking(
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                if total_bytes.is_some_and(|total| downloaded + n as u64 > total) {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return update_and_emit(app, state, |inner| {
+                        inner.snapshot.phase = UpdaterPhase::Error;
+                        inner.snapshot.error = Some("安装包超过签名清单声明的大小".into());
+                    });
+                }
                 if let Err(err) = file.write_all(&buf[..n]) {
                     drop(file);
                     let _ = fs::remove_file(&part_path);
@@ -493,7 +367,10 @@ fn run_download_blocking(
         sha256_verified: true,
         total_bytes: downloaded,
     };
-    if let Err(err) = write_manifest(&version_dir, &manifest) {
+    let save = fs::write(version_dir.join("signed-release.json"), &matched.asset.signed_feed)
+        .map_err(|e| format!("保存签名清单失败：{e}"))
+        .and_then(|_| write_manifest(&version_dir, &manifest));
+    if let Err(err) = save {
         let _ = fs::remove_file(&final_path);
         return update_and_emit(app, state, |inner| {
             inner.snapshot.phase = UpdaterPhase::Error;
@@ -539,6 +416,9 @@ pub async fn updater_check(
         };
 
         let current_snap = hydrate_idle_from_disk(&state_cloned, &identifier);
+        if current_snap.phase == UpdaterPhase::Installing {
+            return current_snap;
+        }
         let current_version = current_snap.current_version.clone();
         let install_mode = current_snap.install_mode;
 
@@ -547,7 +427,7 @@ pub async fn updater_check(
             inner.snapshot.error = None;
         });
 
-        let release = match fetch_latest_github_release() {
+        let release = match feed::fetch() {
             Ok(r) => r,
             Err(err) => {
                 return update_and_emit(&app, &state_cloned, |inner| {
@@ -584,8 +464,9 @@ pub async fn updater_check(
         );
         if let Some(ref m) = matched {
             if let Some((staged_path, manifest)) =
-                check_existing_staged_version(install_mode, &release.version, &m.asset.name)
+                check_existing_staged_version(install_mode, &release.version, m)
             {
+                let install_error = apply::install_error(&staged_path);
                 return update_and_emit(&app, &state_cloned, |inner| {
                     inner.snapshot.phase = UpdaterPhase::Ready;
                     inner.snapshot.latest_version = Some(release.version);
@@ -598,7 +479,7 @@ pub async fn updater_check(
                     inner.snapshot.total_bytes = Some(manifest.total_bytes);
                     inner.snapshot.sha256_verified = manifest.sha256_verified;
                     inner.snapshot.staged_path = Some(staged_path.to_string_lossy().to_string());
-                    inner.snapshot.error = None;
+                    inner.snapshot.error = install_error;
                     inner.expected_sha256 = manifest.sha256;
                     inner.matched_asset = matched;
                 });
@@ -612,6 +493,7 @@ pub async fn updater_check(
             inner.snapshot.published_at = release.published_at;
             inner.snapshot.notes = release.notes;
             inner.snapshot.release_url = release.release_url;
+            inner.snapshot.can_in_place_update = matched.is_some();
             inner.snapshot.asset_name = matched.as_ref().map(|m| m.asset.name.clone());
             inner.snapshot.downloaded_bytes = 0;
             inner.snapshot.total_bytes = matched.as_ref().and_then(|m| m.asset.size);
@@ -656,7 +538,7 @@ pub async fn updater_download(
         let (Some(version), Some(matched)) = (version, matched) else {
             return current_snap;
         };
-        if !current_snap.can_in_place_update {
+        if !current_snap.can_in_place_update || current_snap.phase != UpdaterPhase::Available {
             return current_snap;
         }
 
@@ -688,26 +570,24 @@ pub async fn updater_install_and_restart(
     let state_cloned = state.inner().clone();
     let app_for_blocking = app.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        let (phase, mode, staged_path, expected_sha, sha256_verified) = {
+        let _flight = try_acquire_flight(&state_cloned.in_flight)
+            .ok_or_else(|| "其他更新操作尚未结束，请稍后重试".to_string())?;
+        let (snapshot, expected_sha) = {
             let guard = state_cloned.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                guard.snapshot.phase,
-                guard.snapshot.install_mode,
-                guard.snapshot.staged_path.clone(),
-                guard.expected_sha256.clone(),
-                guard.snapshot.sha256_verified,
-            )
+            (guard.snapshot.clone(), guard.expected_sha256.clone())
         };
 
-        if phase != UpdaterPhase::Ready {
+        if snapshot.phase != UpdaterPhase::Ready {
             return Err("更新尚未下载就绪".to_string());
         }
-        if !sha256_verified {
+        if !snapshot.sha256_verified {
             return Err("更新包未通过 SHA-256 校验，禁止原地覆盖安装".to_string());
         }
         let expected = expected_sha
             .ok_or_else(|| "缺少更新包 SHA-256 摘要，请重新下载".to_string())?;
-        let staged = staged_path
+        let version = snapshot.latest_version.as_deref()
+            .ok_or_else(|| "缺少目标版本".to_string())?;
+        let staged = snapshot.staged_path
             .map(PathBuf::from)
             .ok_or_else(|| "找不到已下载的更新安装包".to_string())?;
 
@@ -719,12 +599,18 @@ pub async fn updater_install_and_restart(
             inner.snapshot.phase = UpdaterPhase::Installing;
             inner.snapshot.error = None;
         });
-        spawn_in_place_update(mode, &staged, std::process::id())
+        if let Err(error) = spawn_in_place_update(snapshot.install_mode, &staged, version, std::process::id()) {
+            update_and_emit(&app_for_blocking, &state_cloned, |inner| {
+                inner.snapshot.phase = UpdaterPhase::Ready;
+                inner.snapshot.error = Some(error.clone());
+            });
+            return Err(error);
+        }
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    crate::shutdown_app_states(&app);
-    app.exit(0);
+    crate::quit_app(&app);
     Ok(())
 }

@@ -4,6 +4,7 @@ import type {
   Harness,
   HostOperation,
   PiPathAttachment,
+  SessionReference,
   SessionSummary,
   SessionView,
   Workspace,
@@ -13,6 +14,8 @@ export type Draft = {
   text: string;
   images: AgentImage[];
   files?: PiPathAttachment[];
+  sessionRefs?: SessionReference[];
+  browser?: import("@/shared/host-rpc").BrowserGrant;
   localCommand?: "compact" | "fork" | null;
 };
 
@@ -36,6 +39,8 @@ export type AgentState = {
   drafts: Record<string, Draft>;
   sendRevisions: Record<string, number>;
   inflightPrompts: Record<string, number>;
+  browserEnabled: boolean;
+  setBrowserEnabled: (enabled: boolean) => void;
   quickHarnesses: string[];
   projectHarnesses: Record<string, string[]>;
   unread: string[];

@@ -1,4 +1,6 @@
+import { useT } from "@/lib/i18n";
 import { useShallow } from "zustand/react/shallow";
+import { confirmDialog } from "@/lib/confirmDialog";
 import { STORAGE_KEYS, readJson, writeJson } from "@/lib/clientStorage";
 import { save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -22,6 +24,7 @@ import {
   ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
+import { COMPACT_CONTENT, COMPACT_ITEM } from "@/shared/ui-primitives";
 import {
   Dialog,
   DialogContent,
@@ -171,6 +174,8 @@ export function AgentSidebar({
   onPiRustSettings,
   workspaceRoots = [],
   onAddWorkspaceRoot,
+  onOpenTerminal,
+  onOpenGit,
 }: {
   onAdd?: () => void;
   onPiRustSettings?: () => void;
@@ -178,7 +183,10 @@ export function AgentSidebar({
   onViewportHover?: (index: number | null) => void;
   workspaceRoots?: string[];
   onAddWorkspaceRoot?: (cwd: string) => void;
+  onOpenTerminal?: (cwd: string) => void;
+  onOpenGit?: (cwd: string) => void;
 }) {
+  const t = useT();
   const {
     workspaces,
     sessions,
@@ -1001,8 +1009,9 @@ export function AgentSidebar({
             )}
           </div>
         </ContextMenuTrigger>
-        <ContextMenuContent className="rounded-xl">
+        <ContextMenuContent className={COMPACT_CONTENT}>
           <ContextMenuItem
+            className={COMPACT_ITEM}
             onSelect={() => {
               setRenaming(session.id);
               setName(session.title);
@@ -1016,6 +1025,7 @@ export function AgentSidebar({
             isPiHarness(session.harnessId)) &&
             !session.readOnly && (
               <ContextMenuItem
+                className={COMPACT_ITEM}
                 disabled={isBusy(liveSession)}
                 onSelect={() => {
                   const state = useAgentStore.getState();
@@ -1051,8 +1061,9 @@ export function AgentSidebar({
                 分叉线程
               </ContextMenuItem>
             )}
-          {!isChatSession(session) && (
+          {!mobile && (
             <ContextMenuItem
+              className={COMPACT_ITEM}
               onSelect={() =>
                 void loadSession(session.id)
                   .then((view) => {
@@ -1069,6 +1080,7 @@ export function AgentSidebar({
             </ContextMenuItem>
           )}
           <ContextMenuItem
+            className={COMPACT_ITEM}
             onSelect={() =>
               void loadSession(session.id)
                 .then((view) => exportSessionMarkdown(view, session))
@@ -1079,6 +1091,7 @@ export function AgentSidebar({
           </ContextMenuItem>
           {!mobile && isPiHarness(session.harnessId) && (
             <ContextMenuItem
+              className={COMPACT_ITEM}
               onSelect={() =>
                 void (async () => {
                   const title = (session.title || "Pi 会话").replace(
@@ -1101,8 +1114,9 @@ export function AgentSidebar({
               导出完整网页
             </ContextMenuItem>
           )}
-          <ContextMenuSeparator />
+          <ContextMenuSeparator className="my-0.5" />
           <ContextMenuItem
+            className={COMPACT_ITEM}
             onSelect={() =>
               command("session.pin", { value: !session.pinned }, session.id)
             }
@@ -1110,6 +1124,7 @@ export function AgentSidebar({
             {session.pinned ? "取消置顶" : "置顶"}
           </ContextMenuItem>
           <ContextMenuItem
+            className={COMPACT_ITEM}
             disabled={isBusy(liveSession)}
             onSelect={() =>
               command(
@@ -1122,28 +1137,42 @@ export function AgentSidebar({
             {session.archived ? "恢复线程" : "归档线程"}
           </ContextMenuItem>
           <ContextMenuItem
+            className={COMPACT_ITEM}
             onSelect={() => {
-              if (
-                isBusy(liveSession) &&
-                !window.confirm("该线程正在运行，确定要断开并终止任务吗？")
-              )
+              const run = () =>
+                command(
+                  "session.close",
+                  isBusy(liveSession) ? { force: true } : {},
+                  session.id,
+                );
+              if (!isBusy(liveSession)) {
+                run();
                 return;
-              command(
-                "session.close",
-                isBusy(liveSession) ? { force: true } : {},
-                session.id,
-              );
+              }
+              void confirmDialog("该线程正在运行，确定要断开并终止任务吗？", {
+                title: "终止任务",
+                kind: "warning",
+                okLabel: "强制断开",
+                cancelLabel: "取消",
+              }).then((confirmed) => {
+                if (confirmed) run();
+              });
             }}
           >
             {isBusy(liveSession) ? "强制断开并终止任务" : "断开代理进程"}
           </ContextMenuItem>
           <ContextMenuItem
-            className="text-destructive"
+            className={`${COMPACT_ITEM} text-destructive`}
             disabled={isBusy(liveSession)}
             onSelect={() => {
-              if (window.confirm(`确认永久删除「${session.title}」？`)) {
-                command("session.delete", {}, session.id);
-              }
+              void confirmDialog(`确认永久删除「${session.title}」？`, {
+                title: "删除线程",
+                kind: "warning",
+                okLabel: "删除",
+                cancelLabel: "取消",
+              }).then((confirmed) => {
+                if (confirmed) command("session.delete", {}, session.id);
+              });
             }}
           >
             删除线程
@@ -1257,11 +1286,15 @@ export function AgentSidebar({
                 </div>
               </ContextMenuTrigger>
               {!!group.id && (
-                <ContextMenuContent>
-                  <ContextMenuItem onSelect={() => setGroupEdit(group)}>
+                <ContextMenuContent className={COMPACT_CONTENT}>
+                  <ContextMenuItem
+                    className={COMPACT_ITEM}
+                    onSelect={() => setGroupEdit(group)}
+                  >
                     重命名组
                   </ContextMenuItem>
                   <ContextMenuItem
+                    className={COMPACT_ITEM}
                     onSelect={() =>
                       updateOrganization(
                         dissolveAgentGroup(organization, group.id),
@@ -1431,12 +1464,13 @@ export function AgentSidebar({
                             </div>
                           </div>
                         </ContextMenuTrigger>
-                        <ContextMenuContent>
+                        <ContextMenuContent className={COMPACT_CONTENT}>
                           {harnesses
                             .filter((harness) => harness.id === "pi-rust")
                             .map((harness) => (
                               <ContextMenuItem
                                 key={harness.id}
+                                className={COMPACT_ITEM}
                                 disabled={
                                   creating || (mobile && !harness.installed)
                                 }
@@ -1470,13 +1504,14 @@ export function AgentSidebar({
                             ))}
                           {!mobile && (
                             <ContextMenuSub>
-                              <ContextMenuSubTrigger>
+                              <ContextMenuSubTrigger className={COMPACT_ITEM}>
                                 移到组
                               </ContextMenuSubTrigger>
-                              <ContextMenuSubContent>
+                              <ContextMenuSubContent className={COMPACT_CONTENT}>
                                 {visibleProjectGroups.map((target) => (
                                   <ContextMenuItem
                                     key={target.id || "__default__"}
+                                    className={COMPACT_ITEM}
                                     onSelect={() => {
                                       updateOrganization(
                                         assignAgentProjectGroup(
@@ -1500,6 +1535,7 @@ export function AgentSidebar({
                           )}
                           {onAddWorkspaceRoot && (
                             <ContextMenuItem
+                              className={COMPACT_ITEM}
                               onSelect={() => {
                                 const targetKey = normalizeWorkspaceRoot(
                                   workspace.cwd,
@@ -1524,18 +1560,36 @@ export function AgentSidebar({
                               添加到左侧工作区
                             </ContextMenuItem>
                           )}
+                          {onOpenTerminal && (
+                            <ContextMenuItem
+                              className={COMPACT_ITEM}
+                              onSelect={() => onOpenTerminal(workspace.cwd)}
+                            >
+                              {t("Open in Terminal")}
+                            </ContextMenuItem>
+                          )}
+                          {onOpenGit && (
+                            <ContextMenuItem
+                              className={COMPACT_ITEM}
+                              onSelect={() => onOpenGit(workspace.cwd)}
+                            >
+                              Git 管理…
+                            </ContextMenuItem>
+                          )}
                           {!mobile && (
                             <ContextMenuItem
+                              className={COMPACT_ITEM}
                               onSelect={() =>
                                 void revealItemInDir(workspace.cwd).catch(
                                   report,
                                 )
                               }
                             >
-                              在目录中显示
+                              {t("Reveal in Finder")}
                             </ContextMenuItem>
                           )}
                           <ContextMenuItem
+                            className={COMPACT_ITEM}
                             onSelect={() =>
                               void navigator.clipboard
                                 .writeText(workspace.cwd)
@@ -1544,8 +1598,9 @@ export function AgentSidebar({
                           >
                             复制路径
                           </ContextMenuItem>
-                          <ContextMenuSeparator />
+                          <ContextMenuSeparator className="my-0.5" />
                           <ContextMenuItem
+                            className={COMPACT_ITEM}
                             onSelect={() =>
                               requestRemoveWorkspace(
                                 workspace.id,
@@ -1641,10 +1696,11 @@ export function AgentSidebar({
                 </div>
               </div>
             </ContextMenuTrigger>
-            <ContextMenuContent>
+            <ContextMenuContent className={COMPACT_CONTENT}>
               {harnesses.map((harness) => (
                 <ContextMenuItem
                   key={harness.id}
+                  className={COMPACT_ITEM}
                   disabled={
                     creating ||
                     (mobile && harness.id === "pi-rust" && !harness.installed)

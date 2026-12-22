@@ -3,9 +3,10 @@
 //! execution delegates to `adapter.rs`.
 
 use super::{
-    adapter::{HarnessAdapter, SessionPhase, QUERY_TIMEOUT},
+    adapter::{SessionPhase, QUERY_TIMEOUT},
     bridge::{lock, Bridge, Wire},
     coordinator::{CachedRequest, Host, Runtime},
+    driver::{driver_for, driver_for_wire},
     protocol::*,
 };
 use serde_json::{json, Value};
@@ -282,6 +283,14 @@ impl Host {
             }
             "session.prompt" => {
                 let id = command.session_id.as_deref().ok_or("缺少会话标识")?;
+                if !payload["browser"].is_null() {
+                    principal.require_desktop()?;
+                    if payload["steer"] == true || payload["queue"] == true || self.view(id)?.busy() {
+                        return Err("请在当前回合结束后发起浏览任务".into());
+                    }
+                }
+                let prepared = self.prepare_references(id, payload).await?;
+                let payload = prepared.as_ref();
                 let _providers = tokio::time::timeout(Duration::from_secs(20), self.provider_gate.read())
                     .await.map_err(|_| "等待代理供应商配置超时，消息未发送")?;
                 let runtime = self.start_runtime(id, false, false, command.instance_id.as_deref()).await?;
@@ -310,7 +319,17 @@ impl Host {
                         return Ok(json!({"accepted": true}));
                     }
                 }
-                self.accept_prompt(id, payload.clone())?;
+                let mut item = prepared.into_owned();
+                // This marker is minted only by the host, never by the caller.
+                if let Some(fields) = item.as_object_mut() {
+                    fields.remove("browserSession");
+                    if principal.desktop && (!view.busy() || fields.get("queue") == Some(&Value::Bool(true))) {
+                        if let Some(session) = self.browser.session(id) {
+                            fields.insert("browserSession".into(), json!(session));
+                        }
+                    }
+                }
+                self.accept_prompt(id, item)?;
                 drop(_gate);
                 self.flush();
                 Ok(json!({"accepted": true}))
@@ -321,10 +340,11 @@ impl Host {
                     .get(id)
                     .cloned()
                     .ok_or("会话没有运行")?;
-                let managed = self.view(id)?.binding.harness_id == super::pi_rust_install::ID;
+                let managed = driver_for(&self.view(id)?.binding.harness_id).is_managed_pi();
                 if managed && !matches!(self.view(id)?.state.as_str(), "working" | "compacting") {
                     return Ok(json!({}));
                 }
+                self.browser.finish(id, &runtime.instance);
                 self.adapter_cancel_turn(id, runtime).await?;
                 self.flush();
                 Ok(json!({}))
@@ -350,7 +370,7 @@ impl Host {
                             v.error = None;
                             v.binding.updated_at = now();
                             v.revision += 1;
-                            v.queue.remove(0)
+                            v.take_next_prompt()
                         });
                     if popped.is_some() {
                         state.dirty.insert(id.into());
@@ -391,7 +411,8 @@ impl Host {
             }
             "session.queue.update" => {
                 let id = command.session_id.as_deref().ok_or("缺少会话标识")?;
-                let next_text = text(payload, "text");
+                let edited = self.prepare_references(id, payload).await?;
+                let next_text = text(&edited, "text");
                 if next_text.trim().is_empty() {
                     return Err("内容不能为空".into());
                 }
@@ -409,6 +430,7 @@ impl Host {
                     if let Some(item) = target {
                         if let Some(obj) = item.as_object_mut() {
                             obj.insert("text".into(), json!(next_text));
+                            obj.insert("sessionRefs".into(), edited["sessionRefs"].clone());
                         }
                     }
                 });
@@ -435,6 +457,13 @@ impl Host {
                 let qid = text(payload, "id");
                 let active_runtime = { lock(&self.runtimes).get(id).cloned() };
                 let _gate = if let Some(runtime) = &active_runtime { Some(runtime.gate.lock().await) } else { None };
+                if let Some(runtime) = active_runtime.as_ref().filter(|rt| rt.bridge.wire == Wire::Pi) {
+                    return if self.steer_pi(id, runtime, payload, true).await? {
+                        Ok(json!({"steered": true}))
+                    } else {
+                        Ok(json!({"prioritized": true}))
+                    };
+                }
                 let mut extracted: Option<(usize, Value)> = None;
                 self.update(id, None, |v| {
                     let pos = if !qid.is_empty() {
@@ -479,7 +508,7 @@ impl Host {
                 {
                     return Err("运行中不能关闭进程，请先停止，或明确选择强制断开".into());
                 }
-                let managed = self.view(id)?.binding.harness_id == super::pi_rust_install::ID;
+                let managed = driver_for(&self.view(id)?.binding.harness_id).is_managed_pi();
                 if managed {
                     let _profile = self.pi_rust_profile.lock().await;
                     self.stop_runtime_async(id, false).await?;
@@ -529,6 +558,7 @@ impl Host {
                             .and_then(Value::as_bool)
                             .unwrap_or(!view.binding.archived)
                     });
+                    if self.view(id)?.binding.archived { self.browser.remove(id); }
                 }
                 self.persist(id)?;
                 Ok(json!(self.view(id)?))
@@ -621,71 +651,16 @@ impl Host {
                     }
                 }
                 let runtime = self.ensure_runtime(id).await?;
-                let _profile = if operation == "session.model" && self.view(id)?.binding.harness_id == super::pi_rust_install::ID {
+                let _profile = if operation == "session.model"
+                    && driver_for(&self.view(id)?.binding.harness_id).is_managed_pi()
+                {
                     Some(self.pi_rust_profile.lock().await)
                 } else { None };
                 if _profile.is_some() {
                     self.check_pi_rust_provider_concurrency(id, Some(&text(payload, "provider")))?;
                 }
                 if operation == "session.compact" {
-                    if runtime.bridge.wire != Wire::Pi {
-                        return Err("该代理没有声明压缩能力".into());
-                    }
-                    {
-                        let _gate = runtime.gate.lock().await;
-                        let view = self.view(id)?;
-                        if view.busy() {
-                            return Err("当前会话正在运行，请稍后压缩上下文".into());
-                        }
-                        if let Some(pi) = runtime.pi_state() {
-                            pi.compacting
-                                .store(true, std::sync::atomic::Ordering::Release);
-                        }
-                        self.update(id, Some(&runtime.instance), |v| {
-                            v.state = SessionPhase::Compacting.as_str().into();
-                            v.error = None;
-                        });
-                    }
-                    self.flush();
-
-                    // 在不持有 runtime.gate 的情况下等待耗时压缩，允许用户在压缩期间正常排队消息。
-                    let rpc_result = runtime
-                        .bridge
-                        .request(
-                            "compact",
-                            json!({"customInstructions": payload.get("instructions")}),
-                            Duration::from_secs(3600),
-                        )
-                        .await;
-                    let refresh_result = if rpc_result.is_ok() {
-                        self.refresh_pi(id, &runtime, true).await
-                    } else {
-                        Ok(())
-                    };
-
-                    let should_drain = {
-                        let _gate = runtime.gate.lock().await;
-                        if let Some(pi) = runtime.pi_state() {
-                            pi.compacting
-                                .store(false, std::sync::atomic::Ordering::Release);
-                        }
-                        let mut became_idle = false;
-                        self.update(id, Some(&runtime.instance), |v| {
-                            if v.state == SessionPhase::Compacting.as_str() {
-                                v.state = SessionPhase::Idle.as_str().into();
-                                became_idle = true;
-                            }
-                        });
-                        became_idle && rpc_result.is_ok() && refresh_result.is_ok()
-                    };
-                    self.flush();
-
-                    let result = rpc_result?;
-                    refresh_result?;
-                    if should_drain {
-                        self.turn_finished(id, &runtime);
-                    }
-                    return Ok(result);
+                    return self.compact_pi(id, &runtime, &payload["instructions"]).await;
                 }
                 let _gate = runtime.gate.lock().await;
                 let view = self.view(id)?;
@@ -735,7 +710,8 @@ impl Host {
                 let id = command.session_id.as_deref().ok_or("缺少会话标识")?;
                 let view = self.view(id)?;
                 let output = text(payload, "outputPath");
-                if view.binding.harness_id == super::pi_rust_install::ID {
+                let driver = driver_for(&view.binding.harness_id);
+                if driver.is_managed_pi() {
                     let cwd = self.session_cwd(id).ok_or("工作目录不存在")?;
                     let data = self.directory.clone();
                     return tokio::task::spawn_blocking(move || {
@@ -748,7 +724,7 @@ impl Host {
                         super::pi_settings::export_session(&binary, args, &super::metadata::display_path(&source), &output, Some((std::path::Path::new(&cwd), &env)))
                     }).await.map_err(|error| error.to_string())?;
                 }
-                if view.binding.harness_id != "pi" {
+                if !driver.is_pi_family() {
                     return Err("仅 Pi 会话支持原生网页导出".into());
                 }
                 let source = view.binding.native_session_path.ok_or("该会话还没有原生历史可以导出")?;
@@ -778,12 +754,13 @@ impl Host {
     ) -> Result<(), String> {
         let _refresh = self.native_refresh.lock().await;
         self.stop_runtime_async(id, false).await?;
+        self.browser.remove(id);
         self.opening.lock().await.remove(id);
         {
             let store = lock(&self.store);
             if hide_native
                 && (view.binding.native_session_id.is_some()
-                    || view.binding.harness_id == super::pi_rust_install::ID)
+                    || driver_for(&view.binding.harness_id).is_managed_pi())
             {
                 let mut hidden = store
                     .preference("hiddenNativeSessions")
@@ -811,8 +788,8 @@ impl Host {
         payload: &Value,
     ) -> Result<Value, String> {
         let source = self.view(id)?;
-        let adapter = HarnessAdapter::for_harness_id(&source.binding.harness_id);
-        if !adapter.supports_native_fork() || source.busy() {
+        let driver = driver_for(&source.binding.harness_id);
+        if !driver.supports_native_fork() || source.busy() {
             return Err("请在空闲的支持分叉的会话中分叉".into());
         }
         let entry_id = payload
@@ -822,11 +799,11 @@ impl Host {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let title = format!("{} · 分叉", source.binding.title);
-        if matches!(adapter, HarnessAdapter::Codex | HarnessAdapter::Antigravity) {
+        if driver.uses_acp_fork() {
             let view = self.fork_acp(id, &source.binding, &title, entry_id).await?;
             return Ok(json!(view));
         }
-        let managed = source.binding.harness_id == super::pi_rust_install::ID;
+        let managed = driver.is_managed_pi();
         if !managed && (source.binding.native_session_path.is_none()
             || !source.messages.iter().any(|m| m.role == "user" || m.role == "assistant"))
         {
@@ -1065,15 +1042,16 @@ impl Host {
             if !images.is_empty() && !view.capabilities.supports_images {
                 return Err("当前代理没有声明图片能力".into());
             }
-            let adapter = HarnessAdapter::for_wire(runtime.bridge.wire, &view.binding.harness_id);
+            let driver = driver_for_wire(runtime.bridge.wire, &view.binding.harness_id);
             if view.busy() {
+                if !payload["browser"].is_null() { return Err("浏览任务不能排队或插队".into()); }
                 let mut item = payload;
                 if let Some(obj) = item.as_object_mut() {
-                    obj.entry("id").or_insert_with(|| json!(new_id()));
+                    obj.insert("id".into(), json!(new_id()));
                 }
-                if adapter != HarnessAdapter::Pi
+                if !driver.is_pi_family()
                     && item.get("steer").and_then(Value::as_bool) == Some(true)
-                    && adapter.supports_live_steer(&runtime)
+                    && driver.supports_live_steer(&runtime)
                 {
                     view.revision += 1;
                     view.binding.updated_at = now();
@@ -1083,7 +1061,7 @@ impl Host {
                     }
                     state.dirty.insert(id.into());
                     (cleared, Some(item))
-                } else if item.get("queue").and_then(Value::as_bool) == Some(true)
+                } else if (view.state == "compacting" || item.get("queue").and_then(Value::as_bool) == Some(true))
                     && view.capabilities.supports_queue
                 {
                     if view.queue.len() >= 20 {
@@ -1118,6 +1096,7 @@ impl Host {
                     return Err("会话正在运行，请加入队列或先停止".into());
                 }
             } else {
+                runtime.references.clear();
                 view.state = SessionPhase::Working.as_str().into();
                 view.queue_paused = false;
                 view.binding.archived = false;
@@ -1184,8 +1163,10 @@ impl Host {
                     host.update(&id, None, |view| {
                         let mut item = payload;
                         if let Some(fields) = item.as_object_mut() {
+                            fields.remove("browser");
                             fields.entry("id").or_insert_with(|| json!(new_id()));
                         }
+                        view.messages.retain(|m| !(m.raw_kind == "pending_user_echo" && item["id"] == m.id));
                         view.queue.insert(0, item);
                         view.queue_paused = true;
                     });
@@ -1199,6 +1180,10 @@ impl Host {
             if let Err(error) = host.prompt_now(&id, &runtime, payload, pi_gate).await {
                 if runtime.bridge.wire == Wire::Pi && runtime.cancel_seq.load(std::sync::atomic::Ordering::Acquire) != cancel_seq {
                     return;
+                }
+                if runtime.active_prompts.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    host.browser.finish(&id, &runtime.instance);
+                    runtime.references.clear();
                 }
                 host.update(&id, Some(&runtime.instance), |v| {
                     if !error.ends_with("响应超时") && !error.contains("长时间无响应") {
@@ -1250,10 +1235,10 @@ impl Host {
         if config_id.is_empty() && operation == "session.model" {
             return Ok(("__model__".into(), value));
         }
-        let adapter = HarnessAdapter::for_harness_id(&view.binding.harness_id);
+        let driver = driver_for(&view.binding.harness_id);
         if config_id.is_empty()
             && operation == "session.thinking"
-            && adapter.supports_thinking_fallback()
+            && driver.supports_thinking_fallback()
         {
             if value.is_empty()
                 || (!view.thinking_levels.is_empty() && !view.thinking_levels.contains(&value))
@@ -1608,7 +1593,15 @@ impl Host {
         if runtime.closing.load(std::sync::atomic::Ordering::Acquire) {
             return Err("代理已断开，请重新连接".into());
         }
-        let message = text(&payload, "text");
+        if runtime.bridge.wire != Wire::Pi {
+            runtime.cancelled.store(false, std::sync::atomic::Ordering::Release);
+        }
+        let mut payload = payload;
+        let mut message = text(&payload, "text");
+        if !payload["browser"].is_null() || payload["browserSession"].is_string() {
+            self.start_browser(id, runtime, &payload["browser"], payload["browserSession"].as_str(), &mut message).await?;
+            payload["text"] = json!(message);
+        }
         let images = payload
             .get("images")
             .and_then(Value::as_array)
@@ -1623,27 +1616,14 @@ impl Host {
                 m.streaming = false;
             }
             if v.binding.title == "新会话" {
-                let truncated = super::coordinator::truncate_prompt_title(&message);
+                let truncated = super::coordinator::truncate_prompt_title(super::session_refs::body(&message));
                 if !truncated.is_empty() {
                     v.binding.title = truncated;
                     v.binding.title_is_placeholder = true;
                 }
             }
-            v.messages.push(Message {
-                id: new_id(),
-                kind: "message".into(),
-                role: "user".into(),
-                text: message.clone(),
-                images: images.clone(),
-                status: "completed".into(),
-                created_at: now_ms(),
-                raw_kind: "pending_user_echo".into(),
-                ..Message::default()
-            });
+            v.echo_prompt(&payload);
         });
-        if runtime.bridge.wire != Wire::Pi {
-            runtime.cancelled.store(false, std::sync::atomic::Ordering::Release);
-        }
         self.persist(id)?;
         let turn_id = new_id();
         self.vcs.suppress_turn_baseline(id, &turn_id);
@@ -1671,6 +1651,7 @@ impl Host {
             });
         }
         self.capture_initial_session_preferences(id);
+        runtime.references.grant(&payload);
         self.adapter_execute_prompt(id, runtime, &turn_id, message, images, pi_gate).await
     }
 

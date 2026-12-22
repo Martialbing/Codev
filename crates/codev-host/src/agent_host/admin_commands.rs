@@ -2,7 +2,8 @@
 //! Extracted from `commands.rs` to establish clean per-domain command boundaries.
 
 use super::{
-    adapter::{HarnessAdapter, QUERY_TIMEOUT},
+    adapter::QUERY_TIMEOUT,
+    driver::driver_for,
     bridge::{lock, Wire},
     coordinator::Host,
     protocol::*,
@@ -81,8 +82,8 @@ impl Host {
             }
             "workspace.skills" => {
                 let wid = text(payload, "workspaceId");
-                let adapter = HarnessAdapter::for_harness_id(&text(payload, "harnessId"));
-                if !adapter.supports_workspace_skill_scan() {
+                let driver = driver_for(&text(payload, "harnessId"));
+                if !driver.supports_workspace_skill_scan() {
                     return Err("该代理的技能由运行时提供".into());
                 }
                 let cwd = lock(&self.state)
@@ -92,7 +93,7 @@ impl Host {
                     .ok_or("工作区不存在")?;
                 let session = self.view(command.session_id.as_deref().ok_or("缺少会话标识")?)?;
                 if session.binding.workspace_id != wid
-                    || HarnessAdapter::for_harness_id(&session.binding.harness_id) != adapter
+                    || driver_for(&session.binding.harness_id).family_key() != driver.family_key()
                 {
                     return Err("技能目录与当前会话不匹配".into());
                 }
@@ -422,7 +423,7 @@ impl Host {
             | "harness.providers.discover" => {
                 principal.require_desktop()?;
                 let harness = text(payload, "harnessId");
-                let id = text(payload, "id");
+                let payload = payload.clone();
                 let host = self.clone();
                 let op = operation.to_owned();
                 let _gate = if operation == "harness.providers.discover" {
@@ -431,7 +432,7 @@ impl Host {
                     Some(self.provider_gate.write().await)
                 };
                 tokio::task::spawn_blocking(move || {
-                    super::providers::catalog_action(&host, &harness, &id, &op)
+                    super::providers::catalog_action(&host, &harness, &payload, &op)
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -696,6 +697,10 @@ impl Host {
         }
     }
 
+    pub fn notepad_changed(&self, revision: u32) {
+        self.emit_event("host.notepad.changed", json!(codev_db::notepad::NotepadChanged { revision }));
+    }
+
     pub(super) async fn execute_host_admin_command(
         self: &Arc<Self>,
         principal: &Principal,
@@ -930,18 +935,20 @@ impl Host {
                 Ok(json!({ "disconnected": true }))
             }
             "host.notepad.load" => {
-                let content = self.app_db.load_notepad()?;
-                Ok(json!({ "content": content }))
+                let db = self.app_db.clone();
+                let mut pad = tokio::task::spawn_blocking(move || db.load_notepad())
+                    .await.map_err(|e| e.to_string())??;
+                pad.read_only = self.is_device_read_only(principal);
+                Ok(json!(pad))
             }
             "host.notepad.save" => {
                 self.require_device_write(principal)?;
-                let content = payload
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                self.app_db.save_notepad(content)?;
-                self.emit_event("host.notepad.changed", json!({ "content": content }));
-                Ok(json!({ "ok": true }))
+                let pad = serde_json::from_value(payload.clone()).map_err(|_| "记事本数据无效")?;
+                let db = self.app_db.clone();
+                let revision = tokio::task::spawn_blocking(move || db.save_notepad(&pad))
+                    .await.map_err(|e| e.to_string())??;
+                self.notepad_changed(revision);
+                Ok(json!(revision))
             }
             "host.org.get" => self.app_db.load_workspace_org(),
             "host.org.set" => {

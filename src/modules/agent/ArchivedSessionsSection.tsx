@@ -4,6 +4,8 @@ import {
   ContextMenuItem,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
+import { confirmDialog } from "@/lib/confirmDialog";
+import { COMPACT_CONTENT, COMPACT_ITEM } from "@/shared/ui-primitives";
 import { HugeiconsIcon } from "@hugeicons/react";
 import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
@@ -83,18 +85,27 @@ export function ArchivedSessionsSection({
                       </button>
                     </div>
                   </ContextMenuTrigger>
-                  <ContextMenuContent>
-                    <ContextMenuItem onSelect={() => onRestore(session.id)}>
+                  <ContextMenuContent className={COMPACT_CONTENT}>
+                    <ContextMenuItem
+                      className={COMPACT_ITEM}
+                      onSelect={() => onRestore(session.id)}
+                    >
                       恢复线程
                     </ContextMenuItem>
                     <ContextMenuItem
-                      className="text-destructive"
+                      className={`${COMPACT_ITEM} text-destructive`}
                       onSelect={() => {
-                        if (
-                          window.confirm(`确认永久删除「${session.title}」？`)
-                        ) {
-                          onDelete(session.id);
-                        }
+                        void confirmDialog(
+                          `确认永久删除「${session.title}」？`,
+                          {
+                            title: "删除线程",
+                            kind: "warning",
+                            okLabel: "删除",
+                            cancelLabel: "取消",
+                          },
+                        ).then((confirmed) => {
+                          if (confirmed) onDelete(session.id);
+                        });
                       }}
                     >
                       删除线程

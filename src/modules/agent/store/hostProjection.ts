@@ -56,6 +56,7 @@ export function shareMessage(
     previous.text === next.text &&
     previous.thinking === next.thinking &&
     previous.status === next.status &&
+    previous.rawKind === next.rawKind &&
     previous.streaming === next.streaming &&
     previous.toolName === next.toolName &&
     previous.toolCallId === next.toolCallId &&
@@ -270,6 +271,16 @@ export function applyHostFrame(store: StoreHandle, frame: Frame) {
   }
   if (frame.type !== "event") return;
   const event = frame.event;
+  if (event.kind === "host.notepad.changed") {
+    const change = event.payload as import("@/shared/host-rpc").NotepadChanged;
+    if (Number.isInteger(change?.revision)) emitHostEvent(event.kind, change);
+    return;
+  }
+  if (event.kind === "pty.changed") {
+    const data = event.payload as { sessions: import("@/shared/host-rpc").PtySessionInfo[] };
+    if (Array.isArray(data?.sessions)) emitHostEvent("pty.changed", data);
+    return;
+  }
   if (event.kind === "vcs.changed") {
     const snap = (event.payload as { snapshot?: VcsSnapshot })?.snapshot;
     if (snap) emitHostEvent("vcs.changed", { snapshot: snap });

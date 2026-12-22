@@ -219,7 +219,7 @@ pub const HOST_OPS: &[(&str, &str)] = &[
     // PTY (Control Plane)
     ("ptyList", "pty.list"),
     ("ptyOpen", "pty.open"),
-    ("ptyResize", "pty.resize"),
+
     ("ptyClose", "pty.close"),
 ];
 
@@ -241,11 +241,30 @@ pub fn render_ts_contracts() -> String {
     );
     out.push_str("// Do not edit manually; run `pnpm contracts:gen` after changing Rust contracts.\n\n");
     for decl in [
+        export_decl::<codev_db::notepad::NoteItemRecord>(&cfg),
+        export_decl::<codev_db::notepad::NoteProjectRecord>(&cfg),
+        export_decl::<codev_db::notepad::NotepadSnapshot>(&cfg),
+        export_decl::<codev_db::notepad::NotepadChanged>(&cfg),
+        export_decl::<crate::fs::SearchHit>(&cfg),
+        export_decl::<crate::fs::GrepMatch>(&cfg),
+        export_decl::<crate::fs::text_rows::TextLinePreview>(&cfg),
+        export_decl::<crate::fs::text_rows::TextLinePreviewWindow>(&cfg),
+        export_decl::<crate::pty::PtyOrigin>(&cfg),
+        export_decl::<crate::pty::PtySessionInfo>(&cfg),
         export_decl::<HostErrorCode>(&cfg),
         export_decl::<HostErrorPayload>(&cfg),
         export_decl::<Capabilities>(&cfg),
         export_decl::<Workspace>(&cfg),
         export_decl::<SessionPreferences>(&cfg),
+        export_decl::<super::browser::TabOwner>(&cfg),
+        export_decl::<super::browser::BrowserTab>(&cfg),
+        export_decl::<super::browser::BrowserSource>(&cfg),
+        export_decl::<super::browser::BrowserStep>(&cfg),
+        export_decl::<super::browser::BrowserTask>(&cfg),
+        export_decl::<super::browser::BrowserGrant>(&cfg),
+        export_decl::<super::browser::BrowserOpen>(&cfg),
+        export_decl::<super::browser::BrowserControl>(&cfg),
+        export_decl::<super::session_refs::SessionReference>(&cfg),
         export_decl::<HarnessRuntimeComponent>(&cfg),
         export_decl::<HarnessRuntimeStatus>(&cfg),
     ] {

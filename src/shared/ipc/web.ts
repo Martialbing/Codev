@@ -4,13 +4,20 @@ export function webProbeUrl<T>(url: string): Promise<T> {
   return invokeIpc<T>("web_probe_url", { url });
 }
 
+export type WebChildOverlay = {
+  holes: { x: number; y: number; width: number; height: number; radius: number }[];
+  modal: boolean;
+  clipOnly?: boolean;
+};
+
 export function webChildSync(args: {
   tabId: number;
   url: string;
   bounds: { x: number; y: number; width: number; height: number } | null;
   visible: boolean;
-}): Promise<void> {
-  return invokeIpc<void>("web_child_sync", args);
+  overlay?: WebChildOverlay;
+}) {
+  return invokeIpc<{ tabId: number; url: string; state: "started" | "finished" } | null>("web_child_sync", args);
 }
 
 export function webChildNavigate(tabId: number, url: string): Promise<void> {

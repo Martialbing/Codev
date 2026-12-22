@@ -10,7 +10,7 @@ use super::{
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
@@ -110,6 +110,7 @@ pub enum DriverRuntimeState {
 }
 
 pub struct Runtime {
+    pub(super) references: super::session_refs::Access,
     pub instance: String,
     pub bridge: Arc<Bridge>,
     pub native_id: Mutex<Option<String>>,
@@ -174,6 +175,8 @@ pub const SESSION_COOKIE_NAME: &str = "codev_session";
 const EVENT_REPLAY_CAP: usize = 128;
 
 pub struct Host {
+    pub browser: super::browser::BrowserService,
+    pub(super) references: super::session_refs::Service,
     pub id: String,
     pub desktop_token: String,
     pub state: Mutex<State>,
@@ -213,15 +216,6 @@ pub struct Host {
     pub fs: Arc<crate::fs::FsService>,
     pub pty: Arc<crate::pty::PtyManager>,
     pub app_db: Arc<crate::app_db::HostAppDb>,
-}
-fn normalize_path_key(path: &Path) -> String {
-    let raw = metadata::display_path(path);
-    let trimmed = raw.trim_end_matches('/');
-    if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_string()
-    }
 }
 
 fn utc_date_folder() -> String {
@@ -286,7 +280,7 @@ pub(super) fn native_session_key(binding: &SessionBinding) -> String {
         .as_deref()
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| {
-            if binding.harness_id == super::pi_rust_install::ID {
+            if super::driver::driver_for(&binding.harness_id).is_managed_pi() {
                 &binding.id
             } else {
                 ""
@@ -296,6 +290,19 @@ pub(super) fn native_session_key(binding: &SessionBinding) -> String {
 }
 impl Host {
     pub fn open(directory: PathBuf, web_directory: PathBuf) -> Result<Arc<Self>, String> {
+        Self::open_with_pty(directory, web_directory, Arc::new(crate::pty::PtyManager::new()))
+    }
+
+    pub fn open_with_pty(directory: PathBuf, web_directory: PathBuf, pty: Arc<crate::pty::PtyManager>) -> Result<Arc<Self>, String> {
+        Self::open_with_shared(directory, web_directory, pty, None)
+    }
+
+    pub fn open_with_shared(
+        directory: PathBuf,
+        web_directory: PathBuf,
+        pty: Arc<crate::pty::PtyManager>,
+        shared_db: Option<codev_db::SharedDb>,
+    ) -> Result<Arc<Self>, String> {
         let store = MetadataStore::open(&directory)?;
         let workspaces: BTreeMap<String, Workspace> = store
             .workspaces()?
@@ -312,14 +319,17 @@ impl Host {
             .filter(|binding| {
                 workspaces.contains_key(&binding.workspace_id)
                     && !hidden.contains(&native_session_key(binding))
-                    && (binding.harness_id == super::pi_rust_install::ID
+                    && (super::driver::driver_for(&binding.harness_id).is_managed_pi()
                         || binding.native_session_path.as_ref().is_none_or(|path| {
                             !std::fs::metadata(path)
                                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                         }))
             })
             .map(|mut b| {
-                if b.harness_id == "acp:codex" && b.imported && b.native_session_id.is_some() {
+                if super::driver::driver_for(&b.harness_id).is_codex()
+                    && b.imported
+                    && b.native_session_id.is_some()
+                {
                     b.read_only = false;
                 }
                 (b.id.clone(), SessionView::new(b))
@@ -348,12 +358,17 @@ impl Host {
                 let _ = workspace_registry.authorize(&ws.cwd);
             }
         }
-        let app_db = Arc::new(crate::app_db::HostAppDb::open_in(&directory)?);
+        let app_db = Arc::new(match shared_db {
+            Some(db) => crate::app_db::HostAppDb::from_shared(db),
+            None => crate::app_db::HostAppDb::open_in(&directory)?,
+        });
         let fs = Arc::new(crate::fs::FsService::new());
-        let pty = Arc::new(crate::pty::PtyManager::new());
+
         Ok(Arc::new(Self {
             id: new_id(),
             desktop_token: super::auth::secret(),
+            references: Default::default(),
+            browser: Default::default(),
             state: Mutex::new(State {
                 sequence: 0,
                 workspaces,
@@ -539,6 +554,21 @@ impl Host {
     }
     pub fn start_background(self: &Arc<Self>) {
         self.start_vcs_and_forge();
+        let mut changes = self.pty.changed.subscribe();
+        let weak = Arc::downgrade(self);
+        let stop = self.shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.notified() => break,
+                    changed = changes.changed() => {
+                        let Some(host) = weak.upgrade() else { break };
+                        if changed.is_err() {break;}
+                        host.emit_event(crate::pty::PTY_CHANGED, json!({"sessions":host.pty.list()}));
+                    }
+                }
+            }
+        });
         // Forward debounced FsWatch batches to the host event stream.
         {
             let weak = Arc::downgrade(self);
@@ -602,7 +632,7 @@ impl Host {
         });
         let host = self.clone();
         tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || host.gc_orphan_chat_dirs(Duration::from_secs(600))).await;
+            let _ = tokio::task::spawn_blocking(move || host.prune_unused_chat_workspaces()).await;
         });
         let host = self.clone();
         tokio::spawn(async move {
@@ -1179,7 +1209,7 @@ impl Host {
             if missing {
                 continue;
             }
-            if binding.harness_id == "acp:codex"
+            if super::driver::driver_for(&binding.harness_id).is_codex()
                 && binding.imported
                 && binding.native_session_id.is_some()
             {
@@ -1242,8 +1272,9 @@ impl Host {
                 .filter(|workspace| !workspace.is_chat())
                 .filter_map(|workspace| {
                 let root = normalize(&workspace.cwd);
-                let matches = cwd == root || (binding.harness_id == "acp:antigravity"
-                    && cwd.strip_prefix(&root).is_some_and(|rest| rest.starts_with('/')));
+                let matches = cwd == root
+                    || (super::driver::driver_for(&binding.harness_id).is_antigravity()
+                        && cwd.strip_prefix(&root).is_some_and(|rest| rest.starts_with('/')));
                 matches.then_some((root.len(), workspace.id.clone()))
             }).max_by_key(|(length, _)| *length).map(|(_, id)| id);
             let Some(workspace_id) = workspace else { continue };
@@ -1303,11 +1334,12 @@ impl Host {
                 }
                 binding.pinned = saved.pinned;
                 binding.archived = saved.archived;
-                binding.read_only = if binding.harness_id == "acp:codex" && saved.imported {
-                    false
-                } else {
-                    saved.read_only
-                };
+                binding.read_only =
+                    if super::driver::driver_for(&binding.harness_id).is_codex() && saved.imported {
+                        false
+                    } else {
+                        saved.read_only
+                    };
                 binding.imported = saved.imported;
                 binding.preferences = saved.preferences.clone();
             }
@@ -1319,7 +1351,7 @@ impl Host {
             .values()
             .filter(|session| {
                 session.instance_id.is_none()
-                    && session.binding.harness_id == "acp:antigravity"
+                    && super::driver::driver_for(&session.binding.harness_id).is_antigravity()
                     && session
                         .binding
                         .native_session_path
@@ -1329,11 +1361,12 @@ impl Host {
             .map(|session| session.binding.id.clone())
             .collect();
         let missing: Vec<String> = state.sessions.values().filter(|session| {
-            session.binding.harness_id != super::pi_rust_install::ID && session.instance_id.is_none() && session.binding.native_session_path.as_ref().is_some_and(|path| {
+            !super::driver::driver_for(&session.binding.harness_id).is_managed_pi() && session.instance_id.is_none() && session.binding.native_session_path.as_ref().is_some_and(|path| {
                 std::fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             })
         }).map(|session| session.binding.id.clone()).collect();
         for id in missing.into_iter().chain(legacy_desktop.iter().cloned()) {
+            self.browser.remove(&id);
             state.sessions.remove(&id);
             state.dirty.remove(&id);
             state.dirty_messages.remove(&id);
@@ -1443,9 +1476,9 @@ impl Host {
         Ok(())
     }
 
-    /// Removes a hidden `chat` workspace and its scratch directory once no live session references it.
+    /// Retire only metadata. Files in the workspace belong to the user.
     pub fn retire_chat_workspace_if_unused(&self, workspace_id: &str) {
-        let retired_cwd = {
+        {
             let mut state = lock(&self.state);
             let is_chat = state
                 .workspaces
@@ -1459,38 +1492,14 @@ impl Host {
             {
                 return;
             }
-            let removed = state.workspaces.remove(workspace_id);
-            if removed.is_some() {
-                state.global_dirty = true;
-            }
-            removed.map(|w| w.cwd)
-        };
+            state.workspaces.remove(workspace_id);
+            state.global_dirty = true;
+        }
         let _ = lock(&self.store).remove_workspace(workspace_id);
-        if let Some(cwd) = retired_cwd {
-            self.remove_chat_scratch_dir(Path::new(&cwd));
-        }
     }
 
-    fn remove_chat_scratch_dir(&self, dir: &Path) {
-        let root = self.chat_sessions_root();
-        let norm_root = metadata::display_path(&root).to_ascii_lowercase();
-        let norm_dir = metadata::display_path(dir).to_ascii_lowercase();
-        if norm_dir == norm_root || !norm_dir.starts_with(&format!("{norm_root}/")) {
-            return;
-        }
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-        if let Some(parent) = dir.parent() {
-            if parent != root && std::fs::read_dir(parent).is_ok_and(|mut it| it.next().is_none()) {
-                let _ = std::fs::remove_dir(parent);
-            }
-        }
-    }
-
-    /// Prunes orphaned chat workspaces and stale unreferenced directories under `chat-sessions/`.
-    pub fn gc_orphan_chat_dirs(&self, max_age: Duration) {
-        let (orphan_ws, live_cwds): (Vec<(String, String)>, HashSet<String>) = {
+    fn prune_unused_chat_workspaces(&self) {
+        let orphan_ids = {
             let mut state = lock(&self.state);
             let used_ids: HashSet<String> = state
                 .sessions
@@ -1503,67 +1512,23 @@ impl Host {
                 .filter(|(id, ws)| ws.is_chat() && !used_ids.contains(*id))
                 .map(|(id, _)| id.clone())
                 .collect();
-            let mut orphan_ws = Vec::new();
-            for id in orphan_ids {
-                if let Some(ws) = state.workspaces.remove(&id) {
-                    orphan_ws.push((id, ws.cwd));
-                    state.global_dirty = true;
+            if !orphan_ids.is_empty() {
+                for id in &orphan_ids {
+                    state.workspaces.remove(id);
                 }
+                state.global_dirty = true;
             }
-            let live_cwds = state
-                .workspaces
-                .values()
-                .filter(|ws| ws.is_chat())
-                .map(|ws| normalize_path_key(Path::new(&ws.cwd)))
-                .collect();
-            (orphan_ws, live_cwds)
+            orphan_ids
         };
-        if !orphan_ws.is_empty() {
-            let store = lock(&self.store);
-            for (id, _) in &orphan_ws {
-                let _ = store.remove_workspace(id);
-            }
-        }
-        for (_, cwd) in orphan_ws {
-            self.remove_chat_scratch_dir(Path::new(&cwd));
-        }
-
-        let root = self.chat_sessions_root();
-        let Ok(date_entries) = std::fs::read_dir(&root) else {
-            return;
-        };
-        let now_time = std::time::SystemTime::now();
-        for date_entry in date_entries.flatten() {
-            let date_path = date_entry.path();
-            if !date_path.is_dir() {
-                continue;
-            }
-            if let Ok(session_entries) = std::fs::read_dir(&date_path) {
-                for entry in session_entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_dir() || live_cwds.contains(&normalize_path_key(&path)) {
-                        continue;
-                    }
-                    let stale = max_age.is_zero()
-                        || entry
-                            .metadata()
-                            .and_then(|m| m.modified())
-                            .ok()
-                            .and_then(|modified| now_time.duration_since(modified).ok())
-                            .is_some_and(|age| age >= max_age);
-                    if stale {
-                        let _ = std::fs::remove_dir_all(&path);
-                    }
-                }
-            }
-            if std::fs::read_dir(&date_path).is_ok_and(|mut it| it.next().is_none()) {
-                let _ = std::fs::remove_dir(&date_path);
-            }
+        let store = lock(&self.store);
+        for id in orphan_ids {
+            let _ = store.remove_workspace(&id);
         }
     }
     pub async fn load_history(&self, id: &str, before: Option<usize>) -> Result<Value, String> {
         let mut view = self.view(id)?;
-        let is_pi_rust = view.binding.harness_id == super::pi_rust_install::ID;
+        let driver = super::driver::driver_for(&view.binding.harness_id);
+        let is_pi_rust = driver.is_managed_pi();
         if is_pi_rust {
             let cwd = self.session_cwd(id).ok_or("工作目录不存在")?;
             if let Some(path) = super::pi_rust::recover(&self.directory, &view.binding, &cwd)? {
@@ -1577,9 +1542,7 @@ impl Host {
                 }
             }
         }
-        if view.binding.native_session_path.is_none()
-            && view.binding.harness_id == "acp:antigravity"
-        {
+        if view.binding.native_session_path.is_none() && driver.is_antigravity() {
             if let Some(sid) = view.binding.native_session_id.as_deref() {
                 let inferred = super::providers::agy_session_app_dir(self, id)
                     .map(|root| root.join("conversations").join(format!("{sid}.db")))
@@ -1609,7 +1572,7 @@ impl Host {
         };
         let previous_instance = view.instance_id.clone();
         let previous_revision = view.revision;
-        let pi = view.binding.harness_id == "pi" || is_pi_rust;
+        let pi = driver.is_pi_family();
         let indexed_agy = antigravity_history::has_indexed_history(&view.binding);
         let native_id = view.binding.native_session_id.clone();
         let anchor_entry_id = before.and_then(|_| {
@@ -1829,6 +1792,7 @@ impl Host {
             Some(self.refresh_pi_model_catalog()?.config)
         } else { None };
         let instance = new_id();
+        let references = self.references.runtime(&mut environment);
         if descriptor.id == "acp:antigravity" {
             let short_key: String = instance.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect();
             let temp_root = std::env::temp_dir().join(format!("cv-agy-{short_key}"));
@@ -1893,6 +1857,7 @@ impl Host {
             })
         };
         let runtime = Arc::new(Runtime {
+            references,
             instance: instance.clone(),
             bridge,
             native_id: Mutex::new(view.binding.native_session_id),
@@ -1998,7 +1963,7 @@ impl Host {
         let state = lock(&self.state);
         lock(&self.runtimes).iter().filter_map(|(id, runtime)| {
             state.sessions.get(id)
-                .filter(|view| view.binding.harness_id == super::pi_rust_install::ID)
+                .filter(|view| super::driver::driver_for(&view.binding.harness_id).is_managed_pi())
                 .map(|_| (id.clone(), runtime.clone()))
         }).collect()
     }
@@ -2059,6 +2024,7 @@ impl Host {
     }
 
     pub fn runtime_failed(&self, id: &str, runtime: &Arc<Runtime>, error: &str) {
+        self.browser.finish(id, &runtime.instance);
         runtime.closing.store(true, Ordering::Release);
         runtime.cancel_seq.fetch_add(1, Ordering::AcqRel);
         runtime.active_prompts.store(0, Ordering::Release);
@@ -2095,12 +2061,14 @@ impl Host {
 
     fn prepare_stop_runtime(&self, id: &str) -> Option<(Arc<Runtime>, bool)> {
         let runtime = lock(&self.runtimes).remove(id)?;
+        self.browser.finish(id, &runtime.instance);
         runtime.closing.store(true, Ordering::Release);
         runtime.cancel_seq.fetch_add(1, Ordering::AcqRel);
         runtime.active_prompts.store(0, Ordering::Release);
         runtime.drain_fs_approvals();
-        let is_pi_rust =
-            self.view(id).is_ok_and(|view| view.binding.harness_id == super::pi_rust_install::ID);
+        let is_pi_rust = self
+            .view(id)
+            .is_ok_and(|view| super::driver::driver_for(&view.binding.harness_id).is_managed_pi());
         Some((runtime, is_pi_rust))
     }
 
@@ -2172,5 +2140,5 @@ pub(super) fn remote_harness(harness: &HarnessDescriptor) -> Value {
 }
 
 pub fn summary(view: &SessionView) -> Value {
-    json!({"id":view.binding.id,"workspaceId":view.binding.workspace_id,"harnessId":view.binding.harness_id,"title":view.binding.title,"updatedAt":view.binding.updated_at,"archived":view.binding.archived,"pinned":view.binding.pinned,"readOnly":view.binding.read_only,"imported":view.binding.imported,"temporary":view.binding.temporary,"instanceId":view.instance_id,"revision":view.revision,"state":view.state,"error":view.error,"preview":view.messages.iter().rev().find(|m|m.kind=="message").map(|m|m.text.chars().take(100).collect::<String>()).unwrap_or_default()})
+    json!({"id":view.binding.id,"workspaceId":view.binding.workspace_id,"harnessId":view.binding.harness_id,"title":view.binding.title,"updatedAt":view.binding.updated_at,"archived":view.binding.archived,"pinned":view.binding.pinned,"readOnly":view.binding.read_only,"imported":view.binding.imported,"temporary":view.binding.temporary,"instanceId":view.instance_id,"revision":view.revision,"state":view.state,"error":view.error,"preview":view.messages.iter().rev().find(|m|m.kind=="message").map(|m|super::session_refs::body(&m.text).chars().take(100).collect::<String>()).unwrap_or_default()})
 }

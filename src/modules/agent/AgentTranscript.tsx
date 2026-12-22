@@ -17,6 +17,7 @@ import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
 import Copy01Icon from "@hugeicons/core-free-icons/Copy01Icon";
 import File01Icon from "@hugeicons/core-free-icons/File01Icon";
 import GitForkIcon from "@hugeicons/core-free-icons/GitForkIcon";
+import Globe02Icon from "@hugeicons/core-free-icons/Globe02Icon";
 import PencilEdit01Icon from "@hugeicons/core-free-icons/PencilEdit01Icon";
 import StopIcon from "@hugeicons/core-free-icons/StopIcon";
 import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
@@ -78,6 +79,8 @@ import {
 } from "./turnTimeline";
 import { onHostEvent } from "@/shared/host-rpc";
 import { useAgentStore } from "./store";
+import { SessionReferences } from "./SessionReferenceChips";
+import { splitReferences } from "./sessionReferences";
 import {
   isBusy,
   isChatWorkspace,
@@ -461,7 +464,8 @@ const Message = memo(function Message({
     );
   }
   const user = message.role === "user";
-  const userParsed = user ? splitUserAttachmentText(message.text) : null;
+  const referenced = user ? splitReferences(message.text) : null;
+  const userParsed = referenced ? splitUserAttachmentText(referenced.text) : null;
   const resolved = user
     ? { thinking: message.thinking, text: userParsed?.body ?? message.text }
     : splitInlineThinking(message.text, message.thinking, message.streaming);
@@ -503,6 +507,7 @@ const Message = memo(function Message({
         </details>
       )}
       {user && imageList}
+      {!!referenced?.refs.length && <SessionReferences items={referenced.refs} />}
       {resolved.text && (
         <div className={user ? "agent-user-bubble" : "agent-markdown"}>
           {user ? (
@@ -518,9 +523,32 @@ const Message = memo(function Message({
           )}
         </div>
       )}
-      {!!userParsed?.attachments.length && (
+      {(!!userParsed?.attachments.length || !!referenced?.browser) && (
         <div className="agent-file-chips mt-1 justify-end">
-          {userParsed.attachments.map((att) => (
+          {referenced?.browser && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="agent-draft-file-chip cursor-default">
+                  <HugeiconsIcon
+                    icon={Globe02Icon}
+                    size={12}
+                    className="shrink-0 text-teal-500"
+                  />
+                  <span className="agent-file-chip-kind">浏览器</span>
+                  <span>已授权本轮操作</span>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent
+                side="bottom"
+                align="end"
+                className="block max-w-md whitespace-pre-wrap break-words text-left leading-relaxed"
+              >
+                <div className="mb-1.5 font-medium">已随本轮注入浏览器协作指引</div>
+                <div className="text-[11px] opacity-85">{referenced.browser}</div>
+              </TooltipContent>
+            </Tooltip>
+          )}
+          {userParsed?.attachments.map((att) => (
             <span
               key={att.path}
               title={att.path}
@@ -533,6 +561,11 @@ const Message = memo(function Message({
             </span>
           ))}
         </div>
+      )}
+      {user && message.rawKind === "pending_steer" && (
+        <span className="text-[11px] text-muted-foreground">
+          {message.status === "queued" ? "已插队 · 等待接收" : "插队中…"}
+        </span>
       )}
       {!user && imageList}
       {!activelyStreaming && (resolved.text || clock) && (
@@ -1006,10 +1039,18 @@ export function AgentTranscript({
   const turnGit = gitUiEnabled
     ? ((session.statuses?.turnGit as VcsTurnDiffSummary | undefined) ?? null)
     : null;
-  const blocks = useMemo(
-    () => buildTranscriptBlocks(session.messages, turnRunning, cwd, turnGit),
-    [session.messages, turnRunning, cwd, turnGit],
-  );
+  const blocks = useMemo(() => {
+    // 插队尚未被原生运行器消费时，显示在流末尾，但不截断当前工具轮次。
+    const pending = session.messages.filter((m) => m.rawKind === "pending_steer");
+    const messages = pending.length
+      ? session.messages.filter((m) => m.rawKind !== "pending_steer")
+      : session.messages;
+    const result = buildTranscriptBlocks(messages, turnRunning, cwd, turnGit);
+    for (const message of pending) {
+      result.push({ kind: "message", id: message.id, message });
+    }
+    return result;
+  }, [session.messages, turnRunning, cwd, turnGit]);
   const blockIndexByMessageId = useMemo(() => {
     const map = new Map<string, number>();
     blocks.forEach((block, index) => {
@@ -1078,7 +1119,7 @@ export function AgentTranscript({
     return () => clearInterval(timer);
   }, [turnRunning]);
   const openPath = (path: string) => {
-    if (onOpenFile && !useAgentStore.getState().mobile) {
+    if (onOpenFile) {
       onOpenFile(path);
       return;
     }
@@ -1220,7 +1261,8 @@ export function AgentTranscript({
       return;
     const idx = current.messages.findIndex((m) => m.id === lastUserMessageId);
     const lastMessage = idx >= 0 ? current.messages[idx] : undefined;
-    const attachments = splitUserAttachmentText(lastMessage?.text ?? text);
+    const parsed = splitReferences(lastMessage?.text ?? text);
+    const attachments = splitUserAttachmentText(parsed.text);
     const rawImages = lastMessage?.images ?? [];
     editingLast.current = true;
     setEditingLast(true);
@@ -1253,6 +1295,7 @@ export function AgentTranscript({
       }
       store.setDraft(session.id, {
         text: attachments.body,
+        sessionRefs: parsed.refs,
         files: attachments.attachments,
         images: images.filter((image): image is AgentImage => !!image),
       });

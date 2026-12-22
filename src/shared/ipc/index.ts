@@ -1,11 +1,16 @@
 export {
   Channel,
   convertFileSrc,
-  invokeIpc,
   type IpcWorkspaceEnv,
   isTauri,
   openExternalUrl,
 } from "./core";
+export {
+  browserControl,
+  browserExcerpt,
+  browserTabReady,
+  browserTasks,
+} from "./browser";
 export {
   agentHostBootstrap,
   appDbNotepadLoad,
@@ -79,6 +84,7 @@ export {
   voiceTtsStart,
 } from "./voice";
 export {
+  type WebChildOverlay,
   webChildClose,
   webChildHistory,
   webChildNavigate,

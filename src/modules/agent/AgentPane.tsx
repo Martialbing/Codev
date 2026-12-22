@@ -102,6 +102,9 @@ export function AgentPane({
   onOpenFile,
   onOpenDiff,
   onAddWorkspaceRoot,
+  onOpenTerminal,
+  onOpenGit,
+  onRequestDirectory,
   mobile = false,
 }: {
   active?: boolean;
@@ -114,6 +117,9 @@ export function AgentPane({
     options?: { activate?: boolean },
   ) => void;
   onAddWorkspaceRoot?: (cwd: string) => void;
+  onOpenTerminal?: (cwd: string) => void;
+  onOpenGit?: (cwd: string) => void;
+  onRequestDirectory?: () => void;
   mobile?: boolean;
 }) {
   const state = useAgentStore(
@@ -206,6 +212,7 @@ export function AgentPane({
   useNativeAgentDrop(isTauri() && active);
   useEffect(() => {
     if (
+      !isTauri() ||
       mobile ||
       initializedWorkspace.current ||
       state.connection !== "connected" ||
@@ -304,6 +311,7 @@ export function AgentPane({
     finishDrag();
   };
   const addDirectory = async () => {
+    if (onRequestDirectory) return onRequestDirectory();
     if (mobile) {
       const raw = window.prompt("输入宿主机工作区完整路径（例如 D:\\projects\\my-app 或 /home/user/repo）：");
       const cwd = raw?.trim();
@@ -426,12 +434,12 @@ export function AgentPane({
             );
           })()}
         </div>
-        {mobile && (
+        {!isTauri() && (
           <Button
             variant="ghost"
             size="sm"
             className="h-6 px-1.5 text-[11px]"
-            title="断开此手机设备的配对会话"
+            title="断开此设备的配对会话"
             aria-label="退出设备连接"
             onClick={() =>
               window.dispatchEvent(new Event("codev:agent-logout"))
@@ -489,11 +497,11 @@ export function AgentPane({
             <HugeiconsIcon icon={Analytics01Icon} size={16} />
           </Button>
         )}
-        {!mobile && (
+        {isTauri() && (
           <Button
             variant="ghost"
             size="icon-sm"
-            title="代理命令、环境诊断、手机连接与语音设置"
+            title="代理命令、环境诊断、语音、远程连接与浏览器设置"
             aria-label="代理与手机设置"
             onClick={() => setSettings("pi")}
           >
@@ -514,7 +522,7 @@ export function AgentPane({
       {!mobile && !welcomeDismissed && (
         <div className="agent-welcome-tip" role="note">
           <span>
-            提示：在右侧项目上选择代理即可新建会话。输入框支持拖放图片/文件与{" "}
+            提示：在项目上选择代理即可新建会话。输入框支持拖放图片/文件与{" "}
             <code>Ctrl+F</code> 搜索。
           </span>
           <button
@@ -924,6 +932,8 @@ export function AgentPane({
                 onViewportHover={state.slots.length > 1 ? setHover : undefined}
                 workspaceRoots={workspaceRoots}
                 onAddWorkspaceRoot={!mobile ? onAddWorkspaceRoot : undefined}
+                onOpenTerminal={onOpenTerminal}
+                onOpenGit={onOpenGit}
               />
             </div>
           </>

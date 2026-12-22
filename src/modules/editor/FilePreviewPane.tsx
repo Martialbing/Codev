@@ -1,3 +1,5 @@
+import type { TextLinePreview, TextLinePreviewWindow } from "@/shared/host-rpc";
+import { TextPreviewRow } from "@/shared/text-search";
 import { bindFileScroll } from "@/modules/reader";
 import { ImageViewport } from "@/modules/reader";
 import { ParquetPreview } from "@/modules/reader";
@@ -24,6 +26,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { columnToIndex, previewCharLimit } from "./lib/textPreview";
 import type { EditorPaneHandle } from "./EditorPane";
 import {
   collectLineOffsets,
@@ -42,24 +45,10 @@ type Props = {
   active?: boolean;
   onDirtyChange?: (dirty: boolean) => void;
   textOnly?: boolean;
+  onOpenFull?: () => void;
 };
 
 type PreviewKind = "asset" | "text" | "parquet";
-
-type TextLinePreview = {
-  preview: string;
-  offset: number;
-  nextOffset: number;
-  truncated: boolean;
-};
-
-type TextLinePreviewWindow = {
-  startLine: number;
-  lines: TextLinePreview[];
-  nextOffset: number;
-  totalBytes: number;
-  hasMore: boolean;
-};
 
 type TextMatch = {
   offset: number;
@@ -77,7 +66,6 @@ type TextSearchResult = {
 type WindowSearchMatch = {
   from: number;
   to: number;
-  globalOffset: number;
 };
 
 type LoadState =
@@ -138,22 +126,14 @@ function filenameFromPath(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
 }
 
-/** 计算 UTF-8 文本前缀的字节长度，用于对齐 Rust 返回的文件偏移。 */
-function utf8ByteLength(value: string): number {
-  return new TextEncoder().encode(value).length;
-}
-
-/** 收集当前纯文本窗口内的全部搜索命中并映射到文件偏移。 */
 function collectWindowSearchMatches(
   content: string,
-  windowOffset: number,
   query: string,
   options: TextSearchOptions,
 ): WindowSearchMatch[] {
   return findLiteralMatches(content, query, options).map((from) => ({
     from,
     to: from + query.length,
-    globalOffset: windowOffset + utf8ByteLength(content.slice(0, from)),
   }));
 }
 
@@ -174,7 +154,7 @@ function renderWindowSearchText(
     parts.push(
       <span
         className={
-          match.globalOffset === activeOffset
+          match.from === activeOffset
             ? "codev-search-active"
             : "codev-search-match"
         }
@@ -234,8 +214,8 @@ function mergePreviewWindow(
 // 以短预览按窗填充高度，全文只在复制时从磁盘读取。
 const TextWindowPreview = forwardRef<
   TextSearchHandle,
-  { path: string; reloadKey: number }
->(function TextWindowPreview({ path, reloadKey }, ref) {
+  { path: string; reloadKey: number; onOpenFull?: () => void }
+>(function TextWindowPreview({ path, reloadKey, onOpenFull }, ref) {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const queryRef = useRef("");
   const optionsRef = useRef<TextSearchOptions>({ caseSensitive: false });
@@ -291,7 +271,7 @@ const TextWindowPreview = forwardRef<
         startLine,
         startOffset,
         maxLines: LINE_PREVIEW_PAGE,
-        previewChars: 240,
+        previewChars: previewCharLimit(path),
         workspace: currentWorkspaceEnv(),
       });
       if (generation !== fetchRef.current) return window;
@@ -577,6 +557,11 @@ const TextWindowPreview = forwardRef<
                 行 · 第 {currentLocationRef.current.column.toLocaleString()} 列
               </span>
             ) : null}
+            {onOpenFull && (
+              <button type="button" className="hover:text-foreground" onClick={onOpenFull}>
+                加载全文编辑
+              </button>
+            )}
             <span className="ml-auto tabular-nums">
               {formatPreviewBytes(totalBytes)}
             </span>
@@ -593,36 +578,26 @@ const TextWindowPreview = forwardRef<
               {virtualItems.map((item) => {
                 const row = lines[item.index];
                 const preview = row?.preview ?? "";
+                const match = matchesRef.current[currentMatchRef.current];
                 return (
-                  <div
+                  <TextPreviewRow
                     key={item.key}
-                    data-line-index={item.index}
-                    data-search-current={
-                      matchesRef.current[currentMatchRef.current]?.line ===
-                      item.index + 1
-                        ? "true"
-                        : undefined
-                    }
-                    className={`absolute top-0 left-0 min-w-[120ch] overflow-hidden whitespace-nowrap px-3 select-text ${matchesRef.current[currentMatchRef.current]?.line === item.index + 1 ? "border-l-2 border-primary bg-primary/10" : ""}`}
-                    style={{
-                      height: `${item.size}px`,
-                      transform: `translateY(${item.start}px)`,
-                    }}
+                    index={item.index}
+                    active={match?.line === item.index + 1}
+                    truncated={row?.truncated}
+                    style={{ height: item.size, transform: `translateY(${item.start}px)` }}
+                    className="absolute top-0 left-0 min-w-[120ch]"
                   >
                     {renderWindowSearchText(
                       preview,
                       collectWindowSearchMatches(
                         preview,
-                        row?.offset ?? 0,
                         queryRef.current,
                         optionsRef.current,
                       ),
-                      matchesRef.current[currentMatchRef.current]?.offset,
+                      match?.line === item.index + 1 ? columnToIndex(preview, match.column) : undefined,
                     )}
-                    {row?.truncated ? (
-                      <span className="text-muted-foreground">…</span>
-                    ) : null}
-                  </div>
+                  </TextPreviewRow>
                 );
               })}
             </div>
@@ -772,7 +747,7 @@ export const FilePreviewPane = memo(
 // 提供只读预览器的编辑器句柄，保持标签和刷新接口稳定。
 const MediaOrTextPreviewPane = memo(
   forwardRef<EditorPaneHandle, Props>(function MediaOrTextPreviewPane(
-    { path, onDirtyChange, textOnly = false, active = true },
+    { path, onDirtyChange, textOnly = false, active = true, onOpenFull },
     ref,
   ) {
     const rootRef = useRef<HTMLDivElement>(null);
@@ -833,6 +808,7 @@ const MediaOrTextPreviewPane = memo(
             ref={textSearchRef}
             path={path}
             reloadKey={reloadKey}
+            onOpenFull={onOpenFull}
           />
         )}
       </div>

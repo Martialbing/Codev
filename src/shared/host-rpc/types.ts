@@ -150,6 +150,7 @@ export type SessionView = SessionSummary & {
     index?: number;
     text: string;
     imageCount?: number;
+    sessionRefs?: import("./generated/contracts").SessionReference[];
     images?: AgentImage[];
     steer?: boolean;
   }>;
@@ -161,7 +162,15 @@ export type SessionView = SessionSummary & {
     size?: number;
     [key: string]: unknown;
   };
-  statuses?: Record<string, unknown>;
+  statuses?: Record<string, unknown> & {
+    compaction?: {
+      outcome: "running" | "completed" | "failed" | "aborted";
+      startedAt?: number;
+      tokensBefore?: number;
+      estimatedTokensAfter?: number;
+      error?: string;
+    };
+  };
   historyLoaded: boolean;
   historyOffset: number;
   historyAvailable: boolean;

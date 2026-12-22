@@ -127,6 +127,15 @@ impl MetadataStore {
             )
             .ok()
     }
+    pub fn device_revoked(&self, hash: &str) -> bool {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM host_devices WHERE token_hash=?1 AND revoked=1)",
+                [hash],
+                |r| r.get(0),
+            )
+            .unwrap_or(true)
+    }
     pub fn device_active(&self, id: &str) -> bool {
         self.connection
             .query_row(
