@@ -13,6 +13,7 @@ import {
   type HostOperation,
   isBusy,
   isChatWorkspace,
+  type OrchestrationSettings,
   onHostEvent,
   type SessionView,
   type Workspace,
@@ -35,6 +36,10 @@ import {
 } from "./store/reminders";
 import type { AgentNoticeLevel, AgentState, Draft } from "./store/types";
 import {
+  guardUnexpectedMessageVanish,
+  setSessionResyncHandler,
+} from "./store/vanishGuard";
+import {
   canAcceptViewportSlot,
   MAX_AGENT_VIEWPORTS,
   MAX_WARM_BG_VIEWS,
@@ -47,10 +52,12 @@ import {
 export {
   canAcceptViewportSlot,
   flushPendingDraftSave,
+  guardUnexpectedMessageVanish,
   MAX_AGENT_VIEWPORTS,
   MAX_WARM_BG_VIEWS,
   mergeView,
   notifyAgent,
+  setSessionResyncHandler,
   shareMessage,
   syncSummaryIntoView,
   toSessionSummary,
@@ -79,8 +86,10 @@ function discardEmptySession(
   const state = useAgentStore.getState();
   const draft = state.drafts[id];
   const view = state.views[id];
+  const summary = state.sessions[id];
   if (
-    !(view?.temporary ?? state.sessions[id]?.temporary) ||
+    !(view?.temporary ?? summary?.temporary) ||
+    (view?.pinned ?? summary?.pinned) ||
     state.mobile ||
     draft?.text.trim() ||
     draft?.images.length ||
@@ -91,8 +100,11 @@ function discardEmptySession(
     isBusy(view)
   )
     return;
-  void state.command("session.discard_empty", {}, id).catch(state.report);
+  void state.command(HOST_OPS.sessionDiscardEmpty, {}, id).catch(state.report);
 }
+
+/** @internal Exposed for unit tests only. */
+export const discardEmptySessionForTest = discardEmptySession;
 
 function storeView(incoming: SessionView) {
   touchWarmView(incoming.id);
@@ -121,7 +133,7 @@ function storeView(incoming: SessionView) {
 const openingSessions = new Map<string, Promise<void>>();
 
 function readSessionHistory(id: string) {
-  void agentClient.request("session.history", {}, id).catch((error) => {
+  void agentClient.request(HOST_OPS.sessionHistory, {}, id).catch((error) => {
     const selected = useAgentStore.getState();
     if (selected.views[id]?.capabilities.isDesktopOnlyManaged) {
       const message = error instanceof Error ? error.message : String(error);
@@ -144,7 +156,7 @@ function openSession(id: string) {
   if (pending) return pending;
   const opened = (async () => {
     const view = await agentClient.request<SessionView>(
-      "session.open",
+      HOST_OPS.sessionOpen,
       { loadHistory: false },
       id,
     );
@@ -168,7 +180,7 @@ export async function resolveAgentImageSupport(id: string): Promise<boolean> {
     }
     if (view.capabilities.isDesktopOnlyManaged) {
       const connected = await state.command<SessionView>(
-        "session.connect",
+        HOST_OPS.sessionConnect,
         {},
         id,
       );
@@ -190,6 +202,7 @@ export function focusAgentSession(id: string, open = true) {
   const sessionWsId = state.sessions[id]?.workspaceId;
   const sessionWs = state.workspaces.find((w) => w.id === sessionWsId);
   let evictedIds: string[] = [];
+  const wasUnread = state.unread.includes(id);
   useAgentStore.setState((s) => {
     const pruned = pruneViewsMap(
       s.views,
@@ -211,6 +224,11 @@ export function focusAgentSession(id: string, open = true) {
       unread: s.unread.filter((v) => v !== id),
     };
   });
+  if (wasUnread && state.connection === "connected") {
+    void state
+      .command(HOST_OPS.sessionMarkRead, { sessionIds: [id] })
+      .catch(() => {});
+  }
   notifyEvictedViews(evictedIds);
   const view = state.views[id];
   if (open && (state.selected !== id || !view)) {
@@ -220,6 +238,22 @@ export function focusAgentSession(id: string, open = true) {
 
 export function consumeFrameForTest(frame: Frame) {
   applyHostFrame(useAgentStore, frame);
+}
+
+/** Disconnect the desktop WS client and release cached session state (used by `bot-float` on collapse). */
+export function disconnectDesktop() {
+  stopReady?.();
+  stopReady = null;
+  desktopInit = null;
+  agentClient.disconnect();
+  useAgentStore.setState({
+    connection: "disconnected",
+    workspaces: [],
+    sessions: {},
+    views: {},
+    unread: [],
+    needsAttentionCount: 0,
+  });
 }
 
 export async function withInflightPrompt<T>(
@@ -233,17 +267,30 @@ export async function withInflightPrompt<T>(
 function establish(options: ConnectionOptions, mobile: boolean) {
   useAgentStore.setState({ mobile, error: "" });
   stopReady?.();
+  setSessionResyncHandler((sessionId) => {
+    const state = useAgentStore.getState();
+    if (state.selected === sessionId || state.slots.includes(sessionId)) {
+      void openSession(sessionId).catch(state.report);
+    }
+  });
   let initialReady = true;
   stopReady = agentClient.onReady(() => {
     const state = useAgentStore.getState();
     if (state.selected) void openSession(state.selected).catch(state.report);
     for (const id of new Set(state.slots)) {
-      if (!id || id === state.selected || !state.sessions[id]?.instanceId)
-        continue;
+      if (!id || id === state.selected || !state.sessions[id]) continue;
       void openSession(id).catch(state.report);
     }
     void agentClient
-      .request<string[] | null>("host.quick_harnesses.get")
+      .request<OrchestrationSettings>(HOST_OPS.hostOrchestrationGet)
+      .then((orchestrationSettings) => {
+        if (orchestrationSettings) {
+          useAgentStore.setState({ orchestrationSettings });
+        }
+      })
+      .catch(() => {});
+    void agentClient
+      .request<string[] | null>(HOST_OPS.hostQuickHarnessesGet)
       .then((quickHarnesses) => {
         if (Array.isArray(quickHarnesses)) {
           useAgentStore.setState({ quickHarnesses });
@@ -264,7 +311,7 @@ function establish(options: ConnectionOptions, mobile: boolean) {
             const harnessIds = legacy[workspace.id].filter((id) =>
               available.has(id),
             );
-            await agentClient.request("host.project_harnesses.set", {
+            await agentClient.request(HOST_OPS.hostProjectHarnessesSet, {
               workspaceId: workspace.id,
               harnessIds,
             });
@@ -281,7 +328,7 @@ function establish(options: ConnectionOptions, mobile: boolean) {
       for (const summary of Object.values(state.sessions)) {
         if (!summary.temporary || state.slots.includes(summary.id)) continue;
         void agentClient
-          .request<SessionView>("session.open", {}, summary.id)
+          .request<SessionView>(HOST_OPS.sessionOpen, {}, summary.id)
           .then((view) => {
             storeView(view);
             discardEmptySession(summary.id, useAgentStore.getState().slots);
@@ -331,9 +378,33 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       }
     }
   },
+  orchestrationSettings: {
+    enabled: false,
+    maxConcurrent: 4,
+    maxPerParent: 30,
+    idleTtlSecs: 180,
+    maxDepth: 2,
+    workspaceSessionRead: false,
+    workspaceSessionManage: false,
+    allowSubagentBrowser: false,
+    allowCrossWorkspaceMail: false,
+  },
+  setOrchestrationSettings: async (next) => {
+    const merged = { ...get().orchestrationSettings, ...next };
+    const saved = await agentClient.request<OrchestrationSettings>(
+      HOST_OPS.hostOrchestrationSet,
+      merged,
+    );
+    set({ orchestrationSettings: saved });
+  },
+  promoteSubagent: async (id) => {
+    await get().command(HOST_OPS.sessionPromote, {}, id);
+  },
   quickHarnesses: ["pi", "acp:codex", "acp:antigravity"],
   projectHarnesses: {},
   unread: [],
+  needsAttentionCount: 0,
+  attentionPrefs: { level: "all", digestMinutes: 0 },
   initDesktop: () => {
     if (desktopInit) return desktopInit;
     desktopInit = (async () => {
@@ -428,7 +499,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       return;
     }
     const targetHarness = harnessId ?? state.harnessId;
-    const view = await agentClient.request<SessionView>("session.create", {
+    const view = await agentClient.request<SessionView>(HOST_OPS.sessionCreate, {
       workspaceId: targetWorkspace,
       harnessId: targetHarness,
       connect: false,
@@ -447,7 +518,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       return;
     }
     const targetHarness = harnessId ?? state.harnessId;
-    const view = await agentClient.request<SessionView>("session.create", {
+    const view = await agentClient.request<SessionView>(HOST_OPS.sessionCreate, {
       kind: "chat",
       harnessId: targetHarness,
       connect: false,
@@ -475,7 +546,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     set({ quickHarnesses: harnessIds });
   },
   setProjectHarnesses: async (workspaceId, harnessIds) => {
-    await get().command("host.project_harnesses.set", {
+    await get().command(HOST_OPS.hostProjectHarnessesSet, {
       workspaceId,
       harnessIds,
     });
@@ -490,7 +561,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     if (!get().mobile && get().connection !== "connected") {
       await get().initDesktop();
     }
-    const workspace = await agentClient.request<Workspace>("workspace.add", {
+    const workspace = await agentClient.request<Workspace>(HOST_OPS.workspaceAdd, {
       cwd,
     });
     set((state) => ({

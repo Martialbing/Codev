@@ -10,9 +10,10 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-        ConnectInfo, DefaultBodyLimit, Extension, Path as AxumPath, Query, State,
+        ConnectInfo, DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State,
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
@@ -31,7 +32,7 @@ use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot, Semaphore},
 };
-use tower_http::services::ServeDir;
+use tower_http::{compression::CompressionLayer, services::ServeDir};
 
 const WS_OUTBOUND_CAPACITY: usize = 64;
 const WS_REPLAY_BATCH_THRESHOLD: usize = 32;
@@ -149,8 +150,33 @@ fn same_origin(headers: &HeaderMap) -> bool {
     }
     false
 }
+async fn static_cache_headers(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let mut response = next.run(req).await;
+    if response.status().is_success() && !response.headers().contains_key(header::CACHE_CONTROL) {
+        if path.starts_with("/assets/") {
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        } else if path.ends_with(".html")
+            || path == "/"
+            || path == "/sw.js"
+            || path == "/manifest.webmanifest"
+        {
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        }
+    }
+    response
+}
+
 fn router(host: Arc<Host>, source: ListenerSource) -> Router {
-    let static_files = ServeDir::new(&host.web_directory);
+    let static_files = Router::new()
+        .fallback_service(ServeDir::new(&host.web_directory))
+        .layer(middleware::from_fn(static_cache_headers))
+        .layer(CompressionLayer::new());
     let control_routes = Router::new()
         .route("/", get(|| async { Redirect::temporary("/mobile.html") }))
         .route(
@@ -182,6 +208,7 @@ fn router(host: Arc<Host>, source: ListenerSource) -> Router {
     } else { control_routes };
     control_routes
         .merge(super::session_refs::routes())
+        .merge(super::orchestration::routes())
         .merge(data_routes)
         .layer(Extension(source))
         .fallback_service(static_files)
@@ -230,15 +257,34 @@ async fn workspaces(State(host): State<Arc<Host>>, headers: HeaderMap) -> Respon
         Err(e) => e,
     }
 }
+fn extract_tailscale_serve_login(source: ListenerSource, headers: &HeaderMap) -> Option<&str> {
+    if source != ListenerSource::Loopback {
+        return None;
+    }
+    headers
+        .get("tailscale-user-login")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+}
+
 async fn pair_options(
     State(host): State<Arc<Host>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(source): Extension<ListenerSource>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
 ) -> Response {
-    let tailscale_sso_available = host.tailscale_sso_enabled()
-        && source != ListenerSource::Loopback
-        && tailscale::is_tailscale_ip(peer.ip());
+    let direct_ts = source != ListenerSource::Loopback && tailscale::is_tailscale_ip(peer.ip());
+    let serve_ts = extract_tailscale_serve_login(source, &headers).is_some();
+    let tailscale_sso_available = host.tailscale_sso_enabled() && (direct_ts || serve_ts);
     Json(json!({
         "tailscaleSsoAvailable": tailscale_sso_available,
         "allowCodeOnly": true,
@@ -254,7 +300,8 @@ async fn tailscale_sso(
     if !same_origin(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if source == ListenerSource::Loopback {
+    let serve_login = extract_tailscale_serve_login(source, &headers).map(str::to_string);
+    if source == ListenerSource::Loopback && serve_login.is_none() {
         return error_response("请通过 Tailscale 地址访问以使用同账号直连".into());
     }
     if !host.tailscale_sso_enabled() {
@@ -264,15 +311,32 @@ async fn tailscale_sso(
         )
             .into_response();
     }
-    if let Err(err) = lock(&host.auth).limit(&peer.ip().to_string()) {
+    let rate_key = if let Some(ip) = parse_forwarded_ip(&headers).filter(|_| source == ListenerSource::Loopback) {
+        ip.to_string()
+    } else {
+        peer.ip().to_string()
+    };
+    if let Err(err) = lock(&host.auth).limit(&rate_key) {
         return error_response(err);
     }
-    let peer_info = match tailscale::verify_same_account_peer(peer.ip()).await {
-        Ok(info) => info,
-        Err(err) => return error_response(err),
+    let peer_info = if let Some(login) = serve_login {
+        let forwarded_ip = parse_forwarded_ip(&headers);
+        let node_hint = headers
+            .get("tailscale-node-name")
+            .or_else(|| headers.get("tailscale-user-name"))
+            .and_then(|v| v.to_str().ok());
+        match tailscale::verify_same_account_login(&login, forwarded_ip, node_hint).await {
+            Ok(info) => info,
+            Err(err) => return error_response(err),
+        }
+    } else {
+        match tailscale::verify_same_account_peer(peer.ip()).await {
+            Ok(info) => info,
+            Err(err) => return error_response(err),
+        }
     };
     let device_name = tailscale::format_tailscale_device_name(&peer_info.node_name);
-    match host.issue_device_token(&device_name) {
+    match host.issue_or_rotate_tailscale_device_token(&device_name) {
         Ok((device_id, token)) => {
             let resp = Json(json!({
                 "status": "approved",
@@ -323,10 +387,38 @@ async fn pair_claim(
     }
 }
 
+fn is_priority_event(event: &Event) -> bool {
+    if matches!(
+        event.kind.as_str(),
+        "host.changed"
+            | "host.attention.changed"
+            | "bot.changed"
+            | "cron.changed"
+            | "cron.triggered"
+            | "host.devices.changed"
+            | "vcs.changed"
+            | "forge.updated"
+            | "pty.changed"
+    ) {
+        return true;
+    }
+    if event.kind == "session.patch" {
+        return event
+            .payload
+            .get("view")
+            .and_then(|v| v.get("pendingRequests"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+    }
+    false
+}
+
 #[derive(Deserialize)]
 struct WsQuery {
     #[serde(rename = "sinceSeq")]
     since_seq: Option<u64>,
+    #[serde(rename = "serverId")]
+    server_id: Option<String>,
 }
 
 async fn socket(
@@ -343,10 +435,11 @@ async fn socket(
         Err(e) => return e,
     };
     let since_seq = query.since_seq;
+    let server_id = query.server_id;
     ws.protocols(["codev-events"])
         .max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| connection(host, principal, since_seq, socket))
+        .on_upgrade(move |socket| connection(host, principal, since_seq, server_id, socket))
 }
 
 async fn ws_send(
@@ -363,12 +456,20 @@ async fn connection(
     host: Arc<Host>,
     principal: Principal,
     since_seq: Option<u64>,
+    server_id: Option<String>,
     socket: WebSocket,
 ) {
     let (mut ws_sink, mut receive) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<WsMessage>(WS_OUTBOUND_CAPACITY);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<WsMessage>(WS_OUTBOUND_CAPACITY);
+    let (bulk_tx, mut bulk_rx) = mpsc::channel::<WsMessage>(WS_OUTBOUND_CAPACITY);
     let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
+        loop {
+            let next_msg = tokio::select! {
+                biased;
+                msg = ctrl_rx.recv() => msg,
+                msg = bulk_rx.recv() => msg,
+            };
+            let Some(msg) = next_msg else { break };
             if !ws_send(&mut ws_sink, msg).await {
                 break;
             }
@@ -383,12 +484,19 @@ async fn connection(
     let mut tick = tokio::time::interval(Duration::from_secs(15));
 
     let mut sequence: u64;
-    let replayed = since_seq.and_then(|seq| {
-        if seq == 0 {
-            return None;
-        }
-        host.replay_events_since(seq, WS_REPLAY_BATCH_THRESHOLD)
-    });
+    let server_matches = server_id
+        .as_deref()
+        .is_none_or(|id| id == host.id);
+    let replayed = if server_matches {
+        since_seq.and_then(|seq| {
+            if seq == 0 {
+                return None;
+            }
+            host.replay_events_since(seq, WS_REPLAY_BATCH_THRESHOLD)
+        })
+    } else {
+        None
+    };
     if let Some(batch) = replayed {
         sequence = since_seq.unwrap_or(0);
         for mut ev in batch {
@@ -399,7 +507,7 @@ async fn connection(
             if !principal.desktop {
                 redact_event(&mut ev, host.is_device_read_only(&principal));
             }
-            if out_tx
+            if ctrl_tx
                 .send(WsMessage::Text(json!({"type":"event","event":ev}).to_string().into()))
                 .await
                 .is_err()
@@ -407,10 +515,27 @@ async fn connection(
                 return;
             }
         }
+        let current_seq = lock(&host.state).sequence.max(sequence);
+        if ctrl_tx
+            .send(WsMessage::Text(
+                json!({
+                    "type": "replay_ready",
+                    "protocolVersion": 1,
+                    "serverId": host.id,
+                    "sequence": current_seq,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .is_err()
+        {
+            return;
+        }
     } else {
         let snapshot = host.snapshot_for(&principal);
         sequence = snapshot["sequence"].as_u64().unwrap_or(0);
-        if out_tx
+        if ctrl_tx
             .send(WsMessage::Text(
                 json!({"type":"snapshot","snapshot":snapshot})
                     .to_string()
@@ -434,7 +559,7 @@ async fn connection(
                         let command=match serde_json::from_str::<Command>(&raw){
                             Ok(c)=>c,
                             Err(e)=>{
-                                if out_tx.try_send(WsMessage::Text(json!({"type":"protocol.error","error":e.to_string()}).to_string().into())).is_err() {
+                                if ctrl_tx.try_send(WsMessage::Text(json!({"type":"protocol.error","error":e.to_string()}).to_string().into())).is_err() {
                                     break;
                                 }
                                 continue;
@@ -451,14 +576,14 @@ async fn connection(
                         }
                         if command.operation=="runtime.unsubscribe"{
                             if let Some(id)=&command.session_id{subscribed.remove(id);}
-                            if out_tx.send(WsMessage::Text(json!({"type":"response","requestId":command.request_id,"ok":true,"data":{}}).to_string().into())).await.is_err() {
+                            if ctrl_tx.send(WsMessage::Text(json!({"type":"response","requestId":command.request_id,"ok":true,"data":{}}).to_string().into())).await.is_err() {
                                 break;
                             }
                             continue;
                         }
                         let Ok(permit)=capacity.clone().try_acquire_owned()else{
                             let wire = HostError::RateLimited("并发请求过多".into()).to_wire();
-                            if out_tx.try_send(WsMessage::Text(json!({"type":"response","requestId":command.request_id,"ok":false,"error":wire.message,"errorCode":wire.code,"retryable":wire.retryable}).to_string().into())).is_err() {
+                            if ctrl_tx.try_send(WsMessage::Text(json!({"type":"response","requestId":command.request_id,"ok":false,"error":wire.message,"errorCode":wire.code,"retryable":wire.retryable}).to_string().into())).is_err() {
                                 break;
                             }
                             continue;
@@ -479,15 +604,15 @@ async fn connection(
                         });
                     },
                     Some(Ok(WsMessage::Close(_)))|None|Some(Err(_))=>break,
-                    Some(Ok(WsMessage::Ping(bytes)))=>{let _ = out_tx.try_send(WsMessage::Pong(bytes));},
+                    Some(Ok(WsMessage::Ping(bytes)))=>{let _ = ctrl_tx.try_send(WsMessage::Pong(bytes));},
                     _=>{}
                 }
             },
             Some(reply)=response.recv()=>{
-                if out_tx.send(WsMessage::Text(reply.to_string().into())).await.is_err() {break;}
+                if ctrl_tx.send(WsMessage::Text(reply.to_string().into())).await.is_err() {break;}
             },
             event=events.recv()=>{
-                let payload = match event{
+                let (payload, priority) = match event{
                     Ok(mut event)=>{
                         if event.sequence<=sequence{continue;}
                         sequence=event.sequence;
@@ -498,22 +623,24 @@ async fn connection(
                         if !principal.desktop{
                             redact_event(&mut event, host.is_device_read_only(&principal));
                         }
-                        json!({"type":"event","event":event})
+                        let prio = is_priority_event(&event);
+                        (json!({"type":"event","event":event}), prio)
                     },
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{
                         let snapshot=host.snapshot_for(&principal);
                         sequence=snapshot["sequence"].as_u64().unwrap_or(0);
                         resync_pending = false;
-                        json!({"type":"resync","snapshot":snapshot})
+                        (json!({"type":"resync","snapshot":snapshot}), true)
                     },
                     Err(_)=>break,
                 };
-                match out_tx.try_send(WsMessage::Text(payload.to_string().into())) {
+                let target_tx = if priority { &ctrl_tx } else { &bulk_tx };
+                match target_tx.try_send(WsMessage::Text(payload.to_string().into())) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         if !resync_pending {
                             resync_pending = true;
-                            let _ = out_tx.try_send(WsMessage::Text(
+                            let _ = ctrl_tx.try_send(WsMessage::Text(
                                 json!({"type":"resync_required","sequence":sequence}).to_string().into()
                             ));
                         }
@@ -527,15 +654,16 @@ async fn connection(
                 if resync_pending {
                     let snapshot = host.snapshot_for(&principal);
                     sequence = snapshot["sequence"].as_u64().unwrap_or(0);
-                    if out_tx.try_send(WsMessage::Text(json!({"type":"resync","snapshot":snapshot}).to_string().into())).is_ok() {
+                    if ctrl_tx.try_send(WsMessage::Text(json!({"type":"resync","snapshot":snapshot}).to_string().into())).is_ok() {
                         resync_pending = false;
                     }
                 }
-                let _ = out_tx.try_send(WsMessage::Ping(Vec::new().into()));
+                let _ = ctrl_tx.try_send(WsMessage::Ping(Vec::new().into()));
             }
         }
     }
-    drop(out_tx);
+    drop(ctrl_tx);
+    drop(bulk_tx);
     let _ = writer.await;
 }
 
@@ -604,31 +732,54 @@ async fn fs_blob(
             (start <= end && start < size).then_some((start, end))
         });
 
-    let bytes = match tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = std::fs::File::open(&canonical)?;
-        if let Some((start, end)) = range {
-            f.seek(SeekFrom::Start(start))?;
-            let len = (end - start + 1) as usize;
-            let mut buf = vec![0u8; len];
-            f.read_exact(&mut buf)?;
-            Ok(buf)
-        } else {
-            let mut buf = Vec::with_capacity(size.min(4 * 1024 * 1024) as usize);
-            f.read_to_end(&mut buf)?;
-            Ok(buf)
-        }
-    })
-    .await
-    {
-        Ok(Ok(b)) => b,
-        _ => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"读取文件失败"}))).into_response(),
+    let (start, content_len) = match range {
+        Some((s, e)) => (s, e - s + 1),
+        None => (0, size),
     };
+    let mut file = match tokio::fs::File::open(&canonical).await {
+        Ok(f) => f,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":"读取文件失败"})),
+            )
+                .into_response()
+        }
+    };
+    if start > 0 {
+        use tokio::io::AsyncSeekExt;
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":"读取文件失败"})),
+            )
+                .into_response();
+        }
+    }
+    const BLOB_CHUNK_BYTES: usize = 64 * 1024;
+    let stream = futures_util::stream::try_unfold(
+        (file, content_len),
+        |(mut f, remaining)| async move {
+            use tokio::io::AsyncReadExt;
+            if remaining == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let to_read = (remaining as usize).min(BLOB_CHUNK_BYTES);
+            let mut buf = vec![0u8; to_read];
+            let n = f.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.truncate(n);
+            Ok(Some((axum::body::Bytes::from(buf), (f, remaining - n as u64))))
+        },
+    );
 
     let mut builder = axum::http::Response::builder()
         .header(header::CONTENT_TYPE, mime)
         .header(header::ETAG, etag)
         .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, content_len.to_string())
         .header("X-Content-Type-Options", "nosniff");
     if mime.starts_with("text/html") || mime.starts_with("image/svg") {
         // Isolate raw HTML/SVG blobs rendered directly in browser to prevent XSS token theft.
@@ -645,7 +796,7 @@ async fn fs_blob(
         builder = builder.status(StatusCode::OK);
     }
     builder
-        .body(axum::body::Body::from(bytes))
+        .body(axum::body::Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -943,6 +1094,11 @@ impl Host {
             .and_then(|id| id.ip)
             .or_else(tailscale::detect_tailscale_ip);
         let tailscale_ip_str = tailscale_ip.map(|ip| ip.to_string());
+        let tailscale_dns_name = identity.and_then(|id| id.dns_name.clone());
+        let https_url = tailscale_dns_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|d| format!("https://{d}"));
         if let Some(listener) = lock(&self.remote).as_ref() {
             let port = listener.port;
             let bind_mode = listener.bind_mode.clone();
@@ -980,6 +1136,8 @@ impl Host {
                 "tailscaleSso": cfg.tailscale_sso,
                 "addresses": addresses,
                 "tailscaleIp": active_ts_ip.map(|ip| ip.to_string()),
+                "tailscaleDnsName": tailscale_dns_name,
+                "httpsUrl": https_url,
             })
         } else {
             json!({
@@ -989,6 +1147,8 @@ impl Host {
                 "autoStart": cfg.auto_start,
                 "tailscaleSso": cfg.tailscale_sso,
                 "tailscaleIp": tailscale_ip_str,
+                "tailscaleDnsName": tailscale_dns_name,
+                "httpsUrl": https_url,
             })
         }
     }
@@ -1280,7 +1440,11 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         // Disabled tailscale_sso returns 403 Forbidden.
-        host.save_remote_config(&RemoteConfig::default()).unwrap();
+        host.save_remote_config(&RemoteConfig {
+            tailscale_sso: false,
+            ..RemoteConfig::default()
+        })
+        .unwrap();
         let resp = tailscale_sso(
             State(host.clone()),
             ts_peer,
@@ -1455,5 +1619,66 @@ mod tests {
 
         // Exceeding max_batch forces full snapshot resync (None)
         assert!(host.replay_events_since(2, 3).is_none());
+    }
+
+    #[tokio::test]
+    async fn static_files_apply_compression_and_cache_headers() {
+        use tempfile::TempDir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let dir = TempDir::new().unwrap();
+        let web_dir = dir.path().join("web");
+        let assets_dir = web_dir.join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        let js_body = "export const value = 'hello-codev-mobile-payload';\n".repeat(100);
+        let html_body = "<!doctype html><html><head><title>Codev</title></head><body>".to_string()
+            + &"<!-- padding -->".repeat(150)
+            + "</body></html>";
+        std::fs::write(assets_dir.join("mobile-test.js"), &js_body).unwrap();
+        std::fs::write(web_dir.join("mobile.html"), &html_body).unwrap();
+
+        let host = Host::open(dir.path().join("host"), web_dir).unwrap();
+        let app = router(host, ListenerSource::Tailscale)
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        async fn raw_get(addr: SocketAddr, path: &str, accept_encoding: &str) -> (String, Vec<u8>) {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept-Encoding: {accept_encoding}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let headers = String::from_utf8_lossy(&buf[..split]).to_ascii_lowercase();
+            let body = buf[split + 4..].to_vec();
+            (headers, body)
+        }
+
+        let (js_gzip_headers, js_gzip_body) =
+            raw_get(addr, "/assets/mobile-test.js", "gzip").await;
+        assert!(js_gzip_headers.starts_with("http/1.1 200 ok"));
+        assert!(js_gzip_headers.contains("content-encoding: gzip"));
+        assert!(js_gzip_headers.contains("cache-control: public, max-age=31536000, immutable"));
+        assert!(js_gzip_body.len() < js_body.len());
+
+        let (js_br_headers, js_br_body) = raw_get(addr, "/assets/mobile-test.js", "br").await;
+        assert!(js_br_headers.starts_with("http/1.1 200 ok"));
+        assert!(js_br_headers.contains("content-encoding: br"));
+        assert!(js_br_body.len() < js_body.len());
+
+        let (html_gzip_headers, html_gzip_body) = raw_get(addr, "/mobile.html", "gzip").await;
+        assert!(html_gzip_headers.starts_with("http/1.1 200 ok"));
+        assert!(html_gzip_headers.contains("content-encoding: gzip"));
+        assert!(html_gzip_headers.contains("cache-control: no-cache"));
+        assert!(html_gzip_body.len() < html_body.len());
+
+        server.abort();
     }
 }

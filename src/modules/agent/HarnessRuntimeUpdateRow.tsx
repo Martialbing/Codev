@@ -1,8 +1,8 @@
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 import { HOST_OPS } from "@/shared/host-rpc";
 import { SettingRow } from "@/shared/ui-primitives";
 import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
-import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -11,11 +11,14 @@ import type { HarnessRuntimeStatus } from "./types";
 
 export function HarnessRuntimeUpdateRow({
   harnessId,
+  info,
   onUpdated,
 }: {
   harnessId: string;
+  info?: string;
   onUpdated?: () => void | Promise<void>;
 }) {
+  const t = useT();
   const [status, setStatus] = useState<HarnessRuntimeStatus | null>(null);
   const [checking, setChecking] = useState(false);
   const [updating, setUpdating] = useState(false);
@@ -69,87 +72,85 @@ export function HarnessRuntimeUpdateRow({
         });
       if (!mountedRef.current) return;
       setStatus(next);
-      toast.success("运行时更新完成");
+      toast.success(t("Runtime update complete"));
       await onUpdated?.();
     } catch (err) {
       if (!mountedRef.current) return;
       const message = err instanceof Error ? err.message : String(err);
       setError(message);
-      toast.error(`更新失败：${message}`);
+      toast.error(t("Update failed: {error}").replace("{error}", message));
     } finally {
       if (mountedRef.current) setUpdating(false);
     }
   };
 
-  const singleLatest =
-    status?.components.length === 1
-      ? status.components[0]?.latestVersion
-      : null;
+  const singleComponent =
+    status?.components.length === 1 ? status.components[0] : null;
+  const singleLatest = singleComponent?.latestVersion ?? null;
+  const primaryVersion =
+    singleComponent?.currentVersion ??
+    status?.components.find((c) => c.currentVersion)?.currentVersion ??
+    null;
+  const currentVersionLabel = primaryVersion
+    ? t("Current {version}").replace("{version}", primaryVersion)
+    : status
+      ? t("Not installed")
+      : t("Detecting…");
   const isBusy = checking || updating || status?.updating === true;
-  const showDetails = (status?.components.length ?? 0) > 1;
+  const checkError = error || status?.checkError;
+
+  const infoParts: string[] = [];
+  if (info) infoParts.push(info);
+  if ((status?.components.length ?? 0) > 1 && status) {
+    for (const comp of status.components) {
+      const ver =
+        comp.currentVersion ??
+        (comp.installed ? t("Installed") : t("Not installed"));
+      const src = comp.sourceLabel ? ` (${comp.sourceLabel})` : "";
+      infoParts.push(`${comp.label}: ${ver}${src}`);
+    }
+  }
+  const combinedInfo = infoParts.length ? infoParts.join("\n") : undefined;
 
   return (
     <SettingRow
-      title="版本与更新"
+      title={
+        <span className="inline-flex items-baseline gap-2">
+          <span>{t("Version & updates")}</span>
+          <span className="font-mono text-[11px] font-normal text-muted-foreground/70">
+            {currentVersionLabel}
+          </span>
+        </span>
+      }
+      info={combinedInfo}
       description={
-        <div className="space-y-1">
-          <div>{status?.summary || "正在检测运行时版本…"}</div>
-          {showDetails && status && (
-            <div className="space-y-0.5 text-[11px] text-muted-foreground/85">
-              {status.components.map((comp) => (
-                <div
-                  key={comp.id}
-                  className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
-                >
-                  <span className="font-medium text-foreground/80">
-                    {comp.label}:
-                  </span>
-                  <span className="font-mono">
-                    {comp.currentVersion ?? (comp.installed ? "已安装" : "未安装")}
-                  </span>
-                  {comp.sourceLabel && (
-                    <span className="text-muted-foreground/75">
-                      ({comp.sourceLabel})
-                    </span>
-                  )}
-                  {comp.updateAvailable && comp.latestVersion && (
-                    <span className="text-amber-600 dark:text-amber-400">
-                      → {comp.latestVersion}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-          {(error || status?.checkError) && (
-            <div className="text-[11px] text-amber-600 dark:text-amber-400">
-              {error || status?.checkError}
-            </div>
-          )}
-        </div>
+        checkError ? (
+          <div className="text-[11px] text-amber-600 dark:text-amber-400">
+            {checkError}
+          </div>
+        ) : undefined
       }
       control={
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
           {status?.checkedRemote && !status.updateAvailable && !error && (
-            <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-700 dark:text-emerald-300">
-              <HugeiconsIcon icon={Tick02Icon} size={12} />
-              已是最新
+            <span className="text-[11px] text-muted-foreground/55">
+              {t("Already up to date")}
             </span>
           )}
           <Button
             type="button"
-            size="sm"
+            size="icon-sm"
             variant="ghost"
             disabled={isBusy}
             onClick={() => void fetchStatus(true)}
-            title="检查最新版本"
+            title={t("Check for updates")}
+            aria-label={t("Check for updates")}
           >
             <HugeiconsIcon
               icon={Refresh01Icon}
               size={13}
               className={checking ? "animate-spin" : undefined}
             />
-            检查更新
           </Button>
           {status?.canUpdate && (
             <Button
@@ -160,10 +161,10 @@ export function HarnessRuntimeUpdateRow({
               onClick={() => void handleUpdate()}
             >
               {updating
-                ? "正在更新…"
+                ? t("Updating…")
                 : singleLatest
-                  ? `更新至 ${singleLatest}`
-                  : "一键更新"}
+                  ? t("Update to {version}").replace("{version}", singleLatest)
+                  : t("Update now")}
             </Button>
           )}
         </div>

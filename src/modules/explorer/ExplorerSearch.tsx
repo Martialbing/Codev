@@ -21,7 +21,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { fileIconUrl, useFileIconsReady } from "@/shared/file-icons";
+import { FileIcon, FolderIcon } from "@/shared/file-icons";
 import {
   openInDefaultApp,
   shouldOpenExternally,
@@ -146,7 +146,6 @@ export const ExplorerSearch = forwardRef<ExplorerSearchHandle, Props>(
     ref,
   ) {
     const t = useT();
-    const iconsReady = useFileIconsReady();
     const [query, setQuery] = useState("");
     const [results, setResults] = useState<SearchHit[]>([]);
     const [selectedIndex, setSelectedIndex] = useState(0);
@@ -436,9 +435,6 @@ export const ExplorerSearch = forwardRef<ExplorerSearchHandle, Props>(
                 </div>
               ) : (
                 visible.map((hit, index) => {
-                  const url = hit.is_dir
-                    ? null
-                    : fileIconUrl(hit.name, iconsReady);
                   const isSelected = selectedPaths.includes(hit.path);
                   const isActive = index === selectedIndex;
                   const menuPaths = isSelected ? selectedPaths : [hit.path];
@@ -473,18 +469,12 @@ export const ExplorerSearch = forwardRef<ExplorerSearchHandle, Props>(
                             title={hit.path}
                           >
                             <span className="w-3 shrink-0" />
-                            {url ? (
-                              <img
-                                src={url}
-                                alt=""
-                                className="size-3.5 shrink-0"
-                              />
+                            {hit.is_dir ? (
+                              <FolderIcon className="size-3.5 shrink-0" />
                             ) : (
-                              <HugeiconsIcon
-                                icon={Folder01Icon}
-                                size={13}
-                                strokeWidth={1.75}
-                                className="shrink-0 text-muted-foreground"
+                              <FileIcon
+                                name={hit.name}
+                                className="size-3.5 shrink-0"
                               />
                             )}
                             <span className="min-w-0 flex-1">
@@ -594,7 +584,7 @@ export const ExplorerSearch = forwardRef<ExplorerSearchHandle, Props>(
               )}
               {stats?.scan_incomplete && (
                 <div className="px-3 py-1.5 text-[10px] text-muted-foreground">
-                  当前搜索范围过大&gt;20W文件，目前搜索结果无法搜全，如需请使用everything之类的软件来定位搜索
+                  目录超过 20 万文件，结果未完整覆盖
                 </div>
               )}
             </div>

@@ -18,16 +18,25 @@ pub(super) async fn detect_agy_cli_version() -> Option<(u32, u32, u32)> {
     use std::time::UNIX_EPOCH;
     type VersionCacheEntry = (String, u64, u64, (u32, u32, u32));
     static CACHED: OnceLock<Mutex<Option<VersionCacheEntry>>> = OnceLock::new();
-    let bin = super::super::runtime_updates::resolve_tool_binary("agy")?;
-    let meta = std::fs::metadata(&bin).ok()?;
-    let len = meta.len();
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let canon = bin.canonicalize().unwrap_or_else(|_| bin.clone()).to_string_lossy().into_owned();
+    let (bin, len, mtime, canon) = tokio::task::spawn_blocking(|| {
+        let bin = super::super::runtime_updates::resolve_tool_binary("agy")?;
+        let meta = std::fs::metadata(&bin).ok()?;
+        let len = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let canon = bin
+            .canonicalize()
+            .unwrap_or_else(|_| bin.clone())
+            .to_string_lossy()
+            .into_owned();
+        Some((bin, len, mtime, canon))
+    })
+    .await
+    .ok()??;
     let lock = CACHED.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock() {
         if let Some((ref p, l, m, ver)) = *guard {
@@ -106,7 +115,7 @@ pub(super) fn strip_models_prefix(value: &str) -> &str {
 
 pub(super) fn normalize_acp_model_name(harness: &str, model_id: &str, raw_name: &str) -> String {
     let trimmed_raw = raw_name.trim();
-    if harness != "acp:antigravity" {
+    if !super::super::driver::driver_for(harness).is_antigravity() {
         return if trimmed_raw.is_empty() {
             model_id.to_string()
         } else {
@@ -246,7 +255,7 @@ pub(super) fn apply_provider_scope_with_preferred(
     available_models: Option<&[Value]>,
     preferred_model_id: Option<&str>,
 ) {
-    if view.binding.harness_id == "acp:antigravity" {
+    if super::super::driver::driver_for(&view.binding.harness_id).is_antigravity() {
         if let Some(configured) = configured_models {
             let acp_models = view.models.clone();
             let config_id = acp_models
@@ -477,4 +486,63 @@ pub(in crate::agent_host) fn refresh_view_provider_scope(
         previous_model_id.as_deref(),
     );
     view.capabilities.supports_model_selection = !view.models.is_empty();
+}
+
+pub(in crate::agent_host) fn parse_antigravity_step_message_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(digits) = trimmed.strip_prefix("step-") {
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(format!("step-{digits}"));
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("antigravity:") {
+        let mut parts = rest.rsplitn(3, ':');
+        let role = parts.next()?;
+        let step = parts.next()?;
+        let native_id = parts.next()?;
+        if role == "assistant"
+            && !native_id.is_empty()
+            && !step.is_empty()
+            && step.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(format!("step-{step}"));
+        }
+    }
+    None
+}
+
+pub(in crate::agent_host) fn build_antigravity_fork_meta(
+    messages: &[Message],
+    entry_id: &str,
+) -> Result<(Value, usize), String> {
+    let target_idx = messages
+        .iter()
+        .position(|m| {
+            m.kind == "message"
+                && m.role == "assistant"
+                && (m.source_event_id.as_deref() == Some(entry_id) || m.id == entry_id)
+        })
+        .ok_or("未找到要分叉的 Antigravity 回复节点")?;
+    let target = &messages[target_idx];
+    let message_id = target
+        .source_event_id
+        .as_deref()
+        .and_then(parse_antigravity_step_message_id)
+        .or_else(|| parse_antigravity_step_message_id(&target.id))
+        .or_else(|| parse_antigravity_step_message_id(entry_id))
+        .ok_or("该消息缺少 Antigravity 分叉定位标识，请升级 agy 至 1.5.28+ 或改用整会话分叉")?;
+    Ok((
+        json!({
+            "jetbrains": {
+                "air": {
+                    "fork": {
+                        "version": 1,
+                        "messageId": message_id,
+                    }
+                }
+            }
+        }),
+        target_idx,
+    ))
 }

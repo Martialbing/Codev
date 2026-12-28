@@ -1,8 +1,21 @@
-import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
-import Infinity01Icon from "@hugeicons/core-free-icons/Infinity01Icon";
-import Settings01Icon from "@hugeicons/core-free-icons/Settings01Icon";
+import { useT } from "@/lib/i18n";
+import {
+  SettingSegmentedControl,
+  SettingStatusDot,
+  SettingsSidebarNav,
+  type SettingsSidebarNavSection,
+} from "@/shared/ui-primitives";
+import BotIcon from "@hugeicons/core-free-icons/BotIcon";
+import Clock01Icon from "@hugeicons/core-free-icons/Clock01Icon";
+import Globe02Icon from "@hugeicons/core-free-icons/Globe02Icon";
+import SparklesIcon from "@hugeicons/core-free-icons/SparklesIcon";
+import VolumeHighIcon from "@hugeicons/core-free-icons/VolumeHighIcon";
+import Wifi01Icon from "@hugeicons/core-free-icons/Wifi01Icon";
+import WorkflowSquare01Icon from "@hugeicons/core-free-icons/WorkflowSquare01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useMemo, type HTMLAttributes, type PointerEvent as ReactPointerEvent } from "react";
+import { isTauri } from "@/shared/ipc";
 import { type Diagnosis, verdictMeta } from "./AgentSettingsPanels";
 import { HarnessIcon } from "./HarnessIcon";
 
@@ -13,86 +26,127 @@ export const HARNESS_PANELS = [
   { id: "acp:antigravity", label: "Antigravity" },
 ] as const;
 
-const WORKSPACE_PANELS = [
-  { id: "general", label: "通用", icon: Settings01Icon },
-  { id: "evolution", label: "无限进化", icon: Infinity01Icon },
+export const CAPABILITY_PANELS = [
+  { id: "bot", label: "Bot Steward", icon: BotIcon },
+  { id: "orchestration", label: "Agent Orchestration", icon: WorkflowSquare01Icon },
+  { id: "cron", label: "Scheduled Tasks", icon: Clock01Icon },
+  { id: "skills", label: "Built-in Skills", icon: SparklesIcon },
 ] as const;
 
-export function AgentSettingsNavigation({ panel, diagnoses, remoteEnabled, onSelect }: {
+export const WORKSPACE_PANELS = [
+  { id: "voice", label: "Voice", icon: VolumeHighIcon },
+  { id: "remote", label: "Remote Access", icon: Wifi01Icon },
+  { id: "general", label: "Environment (+Web)", icon: Globe02Icon },
+] as const;
+
+export const EVOLUTION_PANELS = [
+  ...CAPABILITY_PANELS,
+  ...WORKSPACE_PANELS,
+] as const;
+
+export type AgentSettingsPanelId =
+  | (typeof HARNESS_PANELS)[number]["id"]
+  | (typeof EVOLUTION_PANELS)[number]["id"];
+
+export function AgentSettingsNavigation({
+  panel,
+  diagnoses,
+  remoteEnabled,
+  voiceEnabled = false,
+  windowMode = false,
+  onSelect,
+}: {
   panel: string;
   diagnoses: Record<string, Diagnosis>;
   remoteEnabled: boolean;
-  onSelect: (id: string) => void;
+  voiceEnabled?: boolean;
+  windowMode?: boolean;
+  onSelect: (id: AgentSettingsPanelId) => void;
 }) {
-  const itemProps = (id: string) => ({
-    variant: panel === id ? "secondary" as const : "ghost" as const,
-    className: cn(
-      "w-full justify-start gap-2 px-2.5 text-xs",
-      panel === id ? "font-medium text-foreground" : "text-muted-foreground",
-    ),
-    onClick: () => onSelect(id),
-  });
+  const t = useT();
+  const sections = useMemo<SettingsSidebarNavSection[]>(
+    () => [
+      {
+        label: t("Agents"),
+        items: HARNESS_PANELS.map(({ id, label }) => ({
+          id,
+          label,
+          icon: <HarnessIcon harnessId={id} size={15} />,
+          trailing: diagnoses[id] ? (
+            <SettingStatusDot tone={verdictMeta(diagnoses[id], t).tone} />
+          ) : undefined,
+        })),
+      },
+      {
+        label: t("Agent Enhancements"),
+        items: CAPABILITY_PANELS.map(({ id, label, icon }) => ({
+          id,
+          label: t(label),
+          icon: <HugeiconsIcon icon={icon} size={15} />,
+        })),
+      },
+      {
+        label: t("Agent Connections"),
+        items: WORKSPACE_PANELS.map(({ id, label, icon }) => ({
+          id,
+          label: t(label),
+          icon: <HugeiconsIcon icon={icon} size={15} />,
+          trailing:
+            id === "remote" && remoteEnabled ? (
+              <SettingStatusDot
+                tone="active"
+                title={t("Remote access is enabled")}
+              />
+            ) : id === "voice" && voiceEnabled ? (
+              <SettingStatusDot tone="active" title={t("Voice is enabled")} />
+            ) : undefined,
+        })),
+      },
+    ],
+    [diagnoses, remoteEnabled, voiceEnabled, t],
+  );
+
+  const headerProps: HTMLAttributes<HTMLDivElement> = windowMode
+    ? ({
+        "data-tauri-drag-region": true,
+        onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => {
+          if (e.button !== 0 || !isTauri()) return;
+          void getCurrentWindow().startDragging().catch(() => {});
+        },
+      } as HTMLAttributes<HTMLDivElement>)
+    : ({ "data-dialog-drag-handle": "" } as HTMLAttributes<HTMLDivElement>);
+
   return (
-    <nav className="agent-settings-nav reader-scrollbar" aria-label="Agent 设置导航">
-      <div className="agent-settings-brand">
-        <h2>Agent 设置</h2>
-        <p>代理 · 工作区</p>
-      </div>
-      <div className="agent-settings-nav-section">
-        <span className="agent-settings-nav-label">代理</span>
-        {HARNESS_PANELS.map(({ id, label }) => (
-          <Button key={id} size="sm" {...itemProps(id)}>
-            <HarnessIcon harnessId={id} size={15} />
-            <span className="flex-1 truncate text-left">{label}</span>
-            {diagnoses[id] && (
-              <span aria-hidden="true" className={cn(
-                "size-1.5 shrink-0 rounded-full", verdictMeta(diagnoses[id]).dot,
-              )} />
-            )}
-          </Button>
-        ))}
-      </div>
-      <div className="agent-settings-nav-section">
-        <span className="agent-settings-nav-label">工作区</span>
-        {WORKSPACE_PANELS.map(({ id, label, icon }) => (
-          <Button key={id} size="sm" {...itemProps(id)}>
-            <HugeiconsIcon icon={icon} size={15} />
-            <span className="flex-1 truncate text-left">{label}</span>
-            {id === "evolution" && remoteEnabled && (
-              <span title="远程连接已开启" className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
-            )}
-          </Button>
-        ))}
-      </div>
-    </nav>
+    <SettingsSidebarNav
+      title={t("Agent Settings")}
+      ariaLabel={t("Agent settings navigation")}
+      sections={sections}
+      activeId={panel}
+      onSelect={(id) => onSelect(id as AgentSettingsPanelId)}
+      className="agent-settings-nav reader-scrollbar"
+      headerProps={headerProps}
+    />
   );
 }
 
-export function AgentSettingsTabs<T extends string>({ title, tabs, value, onSelect }: {
+export function AgentSettingsTabs<T extends string>({
+  title,
+  tabs,
+  value,
+  onSelect,
+}: {
   title: string;
   tabs: ReadonlyArray<readonly [T, string]>;
   value: T;
   onSelect: (id: T) => void;
 }) {
   return (
-    <div
-      className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border/75 bg-muted/40 p-0.5"
+    <SettingSegmentedControl
       role="tablist"
-      aria-label={title}
-    >
-      {tabs.map(([id, label]) => (
-        <Button
-          key={id}
-          role="tab"
-          aria-selected={value === id}
-          size="xs"
-          variant={value === id ? "secondary" : "ghost"}
-          className={cn("px-2.5 text-xs", value === id ? "font-medium shadow-xs" : "text-muted-foreground")}
-          onClick={() => onSelect(id)}
-        >
-          {label}
-        </Button>
-      ))}
-    </div>
+      ariaLabel={title}
+      value={value}
+      onChange={onSelect}
+      options={tabs.map(([id, label]) => ({ value: id, label }))}
+    />
   );
 }

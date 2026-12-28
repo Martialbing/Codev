@@ -145,7 +145,27 @@ fn keep_main_webview_on_minimize(
         let _ = restore_collapsed_main_window(main, size, true);
     }
     let window = main.clone();
+    let last_width = std::sync::atomic::AtomicU32::new(0);
+    let last_height = std::sync::atomic::AtomicU32::new(0);
+    let last_scale = std::sync::atomic::AtomicU64::new(0);
+    if let Ok(size) = main.inner_size() {
+        last_width.store(size.width, Ordering::Relaxed);
+        last_height.store(size.height, Ordering::Relaxed);
+    }
+    if let Ok(scale) = main.scale_factor() {
+        last_scale.store(scale.to_bits(), Ordering::Relaxed);
+    }
     main.on_window_event(move |event| {
+        let record_geometry = |size: tauri::PhysicalSize<u32>, scale: f64| {
+            last_width.store(size.width, Ordering::Relaxed);
+            last_height.store(size.height, Ordering::Relaxed);
+            last_scale.store(scale.to_bits(), Ordering::Relaxed);
+        };
+        let geometry_changed = |size: tauri::PhysicalSize<u32>, scale: f64| -> bool {
+            last_width.load(Ordering::Relaxed) != size.width
+                || last_height.load(Ordering::Relaxed) != size.height
+                || last_scale.load(Ordering::Relaxed) != scale.to_bits()
+        };
         let restore_web_children = |emit_event: bool| {
             let app_handle = window.app_handle();
             app_handle
@@ -180,6 +200,7 @@ fn keep_main_webview_on_minimize(
                     let _ = restore_collapsed_main_window(&window, *size, false);
                     return;
                 }
+                record_geometry(*size, window.scale_factor().unwrap_or(1.0));
                 let _ = webview.set_bounds(tauri::Rect {
                     position: tauri::PhysicalPosition::new(0, 0).into(),
                     size: (*size).into(),
@@ -203,6 +224,7 @@ fn keep_main_webview_on_minimize(
                 if minimized || too_small {
                     return;
                 }
+                record_geometry(*new_inner_size, *scale_factor);
                 let _ = webview.set_bounds(tauri::Rect {
                     position: tauri::PhysicalPosition::new(0, 0).into(),
                     size: (*new_inner_size).into(),
@@ -216,13 +238,16 @@ fn keep_main_webview_on_minimize(
                     return;
                 }
                 if let Ok(size) = window.inner_size() {
-                    if !main_window_below_min_size(&window, size) {
-                        let _ = webview.set_bounds(tauri::Rect {
-                            position: tauri::PhysicalPosition::new(0, 0).into(),
-                            size: size.into(),
-                        });
-                        restore_web_children(false);
+                    let scale = window.scale_factor().unwrap_or(1.0);
+                    if !geometry_changed(size, scale) || main_window_below_min_size(&window, size) {
+                        return;
                     }
+                    record_geometry(size, scale);
+                    let _ = webview.set_bounds(tauri::Rect {
+                        position: tauri::PhysicalPosition::new(0, 0).into(),
+                        size: size.into(),
+                    });
+                    restore_web_children(false);
                 }
             }
             tauri::WindowEvent::Focused(true) => {
@@ -231,11 +256,25 @@ fn keep_main_webview_on_minimize(
                 }
                 if let Ok(size) = window.inner_size() {
                     if !restore_collapsed_main_window(&window, size, false) {
+                        record_geometry(size, window.scale_factor().unwrap_or(1.0));
                         let _ = webview.set_bounds(tauri::Rect {
                             position: tauri::PhysicalPosition::new(0, 0).into(),
                             size: size.into(),
                         });
                         restore_web_children(true);
+                    }
+                }
+            }
+            tauri::WindowEvent::Destroyed => {
+                let app_handle = window.app_handle();
+                for label in [
+                    "settings",
+                    AGENT_SETTINGS_WINDOW_LABEL,
+                    AGENT_USAGE_WINDOW_LABEL,
+                    BOT_WORKSPACE_WINDOW_LABEL,
+                ] {
+                    if let Some(sub) = app_handle.get_webview_window(label) {
+                        let _ = sub.close();
                     }
                 }
             }
@@ -568,15 +607,11 @@ fn quit_app(app: &tauri::AppHandle) {
     app.exit(0);
 }
 
-/// 托盘「退出」走这条路径，先停 Pi 再结束进程。
-#[tauri::command]
-fn codev_quit(app: tauri::AppHandle) {
-    quit_app(&app);
-}
-
 fn install_tray(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let menu = MenuBuilder::new(app)
         .text("show", "显示主窗口")
+        .text("toggle_bot", "显示 / 隐藏 Bot 悬浮")
+        .separator()
         .text("quit", "退出")
         .build()?;
     let mut builder = TrayIconBuilder::with_id("codev-tray")
@@ -585,6 +620,9 @@ fn install_tray(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>
         .tooltip("Codev")
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_main_window(app),
+            "toggle_bot" => {
+                let _ = app.emit_to("main", "codev:bot-tray-toggle", ());
+            }
             "quit" => quit_app(app),
             _ => {}
         })
@@ -625,38 +663,43 @@ fn set_window_material(
     }
 }
 
-/// 打开并居中单页面设置窗口。
-#[tauri::command]
-async fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
-    let url_path = "settings.html".to_string();
+const AGENT_SETTINGS_WINDOW_LABEL: &str = "agent-settings";
+const AGENT_SETTINGS_PANEL_EVENT: &str = "codev:agent-settings-panel";
+const AGENT_USAGE_WINDOW_LABEL: &str = "agent-usage";
+const BOT_WORKSPACE_WINDOW_LABEL: &str = "bot-workspace";
 
-    if let Some(window) = app.get_webview_window("settings") {
-        let _ = window.set_always_on_top(true);
+struct AuxiliaryWindowSpec<'a> {
+    label: &'a str,
+    title: &'a str,
+    url: String,
+    width: f64,
+    height: f64,
+    min_width: f64,
+    min_height: f64,
+}
+
+/// 统一打开平级独立辅助窗口（支持自由拖出主窗口、透明玻璃材质、零首帧灰闪与最新点击置顶）。
+fn open_auxiliary_window(
+    app: &tauri::AppHandle,
+    spec: AuxiliaryWindowSpec<'_>,
+) -> Result<bool, String> {
+    if let Some(window) = app.get_webview_window(spec.label) {
+        let was_visible = window.is_visible().unwrap_or(false);
+        let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-        let _ = window.center();
-        return Ok(());
+        if !was_visible {
+            let _ = window.center();
+        }
+        return Ok(false);
     }
 
-    let builder = WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App(url_path.into()))
-        .title("Settings")
-        .inner_size(760.0, 620.0)
-        .min_inner_size(680.0, 500.0)
+    let builder = WebviewWindowBuilder::new(app, spec.label, WebviewUrl::App(spec.url.into()))
+        .title(spec.title)
+        .inner_size(spec.width, spec.height)
+        .min_inner_size(spec.min_width, spec.min_height)
         .resizable(true)
-        .visible(false)
-        // Keep settings above the main app window so it doesn't get hidden
-        // when the user clicks back into the editor or terminal (#33).
-        .always_on_top(true);
-
-    // Tie lifecycle to the main window so settings minimizes/closes with it.
-    // macOS: skip parent() — child + always_on_top leaves the settings webview
-    // behind the main window except while the parent is being dragged (#33).
-    #[cfg(not(target_os = "macos"))]
-    let builder = if let Some(main) = app.get_webview_window("main") {
-        builder.parent(&main).map_err(|e| e.to_string())?
-    } else {
-        builder
-    };
+        .visible(false);
 
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -673,7 +716,11 @@ async fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
     let window = builder.build().map_err(|e| e.to_string())?;
     // Tauri's unstable child-webview path skips the Windows resize handler.
     #[cfg(target_os = "windows")]
-    window.set_resizable(true).map_err(|e| e.to_string())?;
+    {
+        window.set_resizable(true).map_err(|e| e.to_string())?;
+        // Pre-apply the active glass material while still hidden so first-frame show never flashes gray.
+        window_material::apply_cached(&window);
+    }
     let _ = window.center();
 
     // Some Linux compositors (GNOME/Mutter with CSD-by-default) ignore the
@@ -685,21 +732,123 @@ async fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     if let Some(main) = app.get_webview_window("main") {
-        if let (Ok(main_pos), Ok(main_size), Ok(settings_size)) = (
+        if let (Ok(main_pos), Ok(main_size), Ok(aux_size)) = (
             main.outer_position(),
             main.outer_size(),
             window.outer_size(),
         ) {
             let x = main_pos.x
-                + ((main_size.width as i32).saturating_sub(settings_size.width as i32)) / 2;
+                + ((main_size.width as i32).saturating_sub(aux_size.width as i32)) / 2;
             let y = main_pos.y
-                + ((main_size.height as i32).saturating_sub(settings_size.height as i32)) / 2;
+                + ((main_size.height as i32).saturating_sub(aux_size.height as i32)) / 2;
             let _ = window.set_position(PhysicalPosition::new(x, y));
         } else {
             let _ = window.center();
         }
     }
 
+    Ok(true)
+}
+
+/// 打开并居中单页面设置窗口（普通平级顶层窗口：最新点击者自然置顶，不压住主窗口右键弹窗/模态框）。
+#[tauri::command]
+async fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
+    open_auxiliary_window(
+        &app,
+        AuxiliaryWindowSpec {
+            label: "settings",
+            title: "Settings",
+            url: "settings.html".to_string(),
+            width: 760.0,
+            height: 620.0,
+            min_width: 680.0,
+            min_height: 500.0,
+        },
+    )?;
+    Ok(())
+}
+
+fn sanitize_agent_settings_panel(panel: Option<&str>) -> String {
+    match panel.map(str::trim).filter(|p| {
+        !p.is_empty()
+            && p.len() <= 32
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b':')
+    }) {
+        Some(valid) => valid.to_string(),
+        None => "pi".to_string(),
+    }
+}
+
+/// 打开独立的 Agent 设置透明玻璃窗口（普通平级顶层窗口：最新点击者自然置顶，支持拖出主窗口）。
+pub(crate) async fn open_agent_settings_window_impl(
+    app: &tauri::AppHandle,
+    panel: Option<&str>,
+) -> Result<(), String> {
+    let panel_id = sanitize_agent_settings_panel(panel);
+    let created = open_auxiliary_window(
+        app,
+        AuxiliaryWindowSpec {
+            label: AGENT_SETTINGS_WINDOW_LABEL,
+            title: "Agent Settings",
+            url: format!("settings.html?view=agent&panel={panel_id}"),
+            width: 980.0,
+            height: 680.0,
+            min_width: 760.0,
+            min_height: 520.0,
+        },
+    )?;
+    if !created {
+        let _ = app.emit_to(
+            AGENT_SETTINGS_WINDOW_LABEL,
+            AGENT_SETTINGS_PANEL_EVENT,
+            &panel_id,
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_agent_settings_window(
+    app: tauri::AppHandle,
+    panel: Option<String>,
+) -> Result<(), String> {
+    open_agent_settings_window_impl(&app, panel.as_deref()).await
+}
+
+/// 打开独立的 Agent 用量统计窗口（与设置窗口同构，支持自由拖拽与玻璃/主题适配）。
+#[tauri::command]
+async fn open_agent_usage_window(app: tauri::AppHandle) -> Result<(), String> {
+    open_auxiliary_window(
+        &app,
+        AuxiliaryWindowSpec {
+            label: AGENT_USAGE_WINDOW_LABEL,
+            title: "Usage Statistics",
+            url: "settings.html?view=usage".to_string(),
+            width: 1040.0,
+            height: 720.0,
+            min_width: 760.0,
+            min_height: 540.0,
+        },
+    )?;
+    Ok(())
+}
+
+/// 打开独立的 Bot 管家工作台窗口（与设置窗口同构，支持自由拖拽与玻璃/主题适配）。
+#[tauri::command]
+async fn open_bot_workspace_window(app: tauri::AppHandle) -> Result<(), String> {
+    open_auxiliary_window(
+        &app,
+        AuxiliaryWindowSpec {
+            label: BOT_WORKSPACE_WINDOW_LABEL,
+            title: "Bot Workspace",
+            url: "settings.html?view=bot".to_string(),
+            width: 860.0,
+            height: 640.0,
+            min_width: 680.0,
+            min_height: 500.0,
+        },
+    )?;
     Ok(())
 }
 
@@ -768,6 +917,7 @@ pub fn run() {
         .manage(history::HistoryState::default())
         .manage(app_db::AppDbState::default())
         .manage(agent_host::AgentHostState::default())
+        .manage(modules::bot_window::BotFloatState::default())
         .manage(updater::UpdaterState::default())
         .manage(voice::VoiceState::default())
         .manage(modules::browser::BrowserWindows::default())
@@ -792,16 +942,10 @@ pub fn run() {
             pty::pty_close_all,
             pty::pty_has_foreground_process,
             pty::pty_has_foreground_job,
-            pty::pty_shell_name,
-            pty::pty_list_shells,
-            fs::tree::list_subdirs,
             fs::tree::fs_read_dir,
             fs::clipboard::fs_get_file_clipboard,
             fs::file::fs_read_file,
             fs::file::fs_read_asset_bytes,
-            fs::file::fs_read_text_window,
-            fs::file::fs_index_text_lines,
-            fs::file::fs_read_text_lines,
             fs::file::fs_read_text_line_previews,
             fs::file::fs_read_full_text_lines,
             fs::file::fs_find_text,
@@ -814,7 +958,6 @@ pub fn run() {
             fs::file::fs_allow_asset,
             fs::file::fs_write_file,
             fs::file::fs_stat,
-            fs::file::fs_canonicalize,
             fs::properties::fs_properties_inspect,
             fs::properties::fs_properties_scan_start,
             fs::properties::fs_properties_scan_cancel,
@@ -822,7 +965,6 @@ pub fn run() {
             fs::mutate::fs_create_dir,
             fs::mutate::fs_rename,
             fs::mutate::fs_delete,
-            fs::mutate::fs_copy,
             fs::transfer::fs_transfer_execute,
             fs::transfer::fs_transfer_cancel,
             fs::transfer::fs_transfer_undo,
@@ -830,11 +972,8 @@ pub fn run() {
             fs::watch::fs_watch_remove,
             fs::search::fs_search_query,
             fs::search::fs_search_cancel,
-            fs::search::fs_list_files,
             fs::grep::fs_grep_interactive,
-            fs::grep::fs_glob,
             workspace::wsl_list_distros,
-            workspace::wsl_default_distro,
             workspace::wsl_home,
             workspace::workspace_authorize,
             workspace::workspace_current_dir,
@@ -842,21 +981,48 @@ pub fn run() {
             get_launch_files,
             get_pending_open_targets,
             open_settings_window,
+            open_agent_settings_window,
+            open_agent_usage_window,
+            open_bot_workspace_window,
+            modules::bot_window::is_bot_float_open,
+            modules::bot_window::open_bot_float_window,
+            modules::bot_window::open_bot_settings_in_main,
+            modules::bot_window::popup_bot_orb_menu,
+            modules::bot_window::set_bot_float_expanded,
+            modules::bot_window::set_bot_float_orb_size,
+            modules::bot_window::show_bot_overlay,
+            modules::bot_window::hide_bot_overlay,
+            modules::bot_window::get_bot_overlay_data,
+            modules::bot_window::open_bot_from_overlay,
+            modules::bot_window::set_bot_float_always_on_top,
+            modules::bot_window::sync_bot_orb_status,
+            modules::bot_window::get_bot_orb_status,
+            modules::bot_window::reset_bot_float_position,
+            modules::bot_window::hide_bot_float_window,
+            modules::bot_window::close_bot_float_window,
+            modules::bot_window::focus_main_window_from_bot,
+            modules::bot_window::open_file_in_main_from_bot,
+            modules::bot_window::focus_session_in_main_from_bot,
+            modules::bot_skins::bot_appearances_dir,
+            modules::bot_skins::bot_appearances_list,
+            modules::bot_skins::bot_appearance_import_image,
+            modules::bot_skins::bot_appearance_import_pet_dir,
+            modules::bot_skins::bot_appearance_delete,
             set_window_material,
-            history::history_suggest,
-            history::history_commands,
-            history::history_record,
             history::history_list,
             app_db::app_db_notepad_load,
             app_db::app_db_notepad_save,
             app_db::app_db_ui_load_all,
             app_db::app_db_ui_set,
+            app_db::app_db_inspect_overview,
+            app_db::app_db_inspect_table,
+            app_db::app_db_inspect_sql,
             agent_host::agent_host_bootstrap,
             agent_host::codev_install_stamp,
             voice::voice_config_list,
             voice::voice_config_read_secret,
+            voice::voice_config_read_gemini_secret,
             voice::voice_config_save,
-            voice::voice_config_copy_to_codex,
             voice::voice_asr_start,
             voice::voice_tts_start,
             github::github_latest_release,
@@ -876,7 +1042,6 @@ pub fn run() {
             web::web_child_history,
             web::web_child_close,
             web::web_child_prune,
-            codev_quit,
         ])
         .build(context)
         .expect("error while building tauri application")

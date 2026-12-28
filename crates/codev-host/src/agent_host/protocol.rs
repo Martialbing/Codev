@@ -52,11 +52,25 @@ pub struct Capabilities {
     pub supports_slash_skill_invocation: bool,
     pub supports_background_steer_wait: bool,
     pub supports_partial_fork: bool,
+    pub supports_live_fork: bool,
     pub is_desktop_only_managed: bool,
+    #[serde(default)]
+    pub installable_in_app: bool,
+    #[serde(default)]
+    pub uses_managed_provider_catalog: bool,
+    #[serde(default)]
+    pub provider_config_mode: String,
+    #[serde(default)]
+    pub filters_skill_slash_commands: bool,
+    #[serde(default)]
+    pub hides_mode_config_option: bool,
+    #[serde(default)]
+    pub supports_live_steer: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
 pub struct HarnessDescriptor {
     pub id: String,
     pub display_name: String,
@@ -123,6 +137,111 @@ impl SessionPreferences {
     }
 }
 
+fn default_max_concurrent() -> u32 {
+    4
+}
+
+fn default_max_per_parent() -> u32 {
+    30
+}
+
+fn default_idle_ttl_secs() -> u32 {
+    180
+}
+
+fn default_max_depth() -> u32 {
+    2
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+    BudgetExceeded,
+    Interrupted,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct SubagentMeta {
+    pub origin_parent_session_id: String,
+    pub root_session_id: String,
+    pub depth: u8,
+    pub agent_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_role: Option<String>,
+    // Legacy `accessMode` keys in persisted bindings are ignored on load: subagents share
+    // their harness's normal session permissions.
+    #[serde(default)]
+    pub run_seq: u32,
+    #[serde(default)]
+    pub completed_seq: u32,
+    #[serde(default)]
+    pub delivered_seq: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub pending_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_outcome: Option<RunOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub promoted: bool,
+    #[serde(default)]
+    pub adopted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub trace_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(rename_all = "camelCase")]
+pub struct OrchestrationSettings {
+    pub enabled: bool,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: u32,
+    #[serde(default = "default_max_per_parent")]
+    pub max_per_parent: u32,
+    #[serde(default = "default_idle_ttl_secs")]
+    pub idle_ttl_secs: u32,
+    #[serde(default = "default_max_depth")]
+    pub max_depth: u32,
+    #[serde(default)]
+    pub workspace_session_read: bool,
+    #[serde(default)]
+    pub workspace_session_manage: bool,
+    #[serde(default)]
+    pub allow_subagent_browser: bool,
+    #[serde(default)]
+    pub allow_cross_workspace_mail: bool,
+}
+
+impl Default for OrchestrationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_concurrent: default_max_concurrent(),
+            max_per_parent: default_max_per_parent(),
+            idle_ttl_secs: default_idle_ttl_secs(),
+            max_depth: default_max_depth(),
+            workspace_session_read: false,
+            workspace_session_manage: false,
+            allow_subagent_browser: false,
+            allow_cross_workspace_mail: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBinding {
@@ -149,10 +268,13 @@ pub struct SessionBinding {
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "SessionPreferences::is_empty")]
     pub preferences: SessionPreferences,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<SubagentMeta>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", default)]
+#[ts(rename_all = "camelCase")]
 pub struct Message {
     pub id: String,
     pub kind: String,
@@ -162,19 +284,27 @@ pub struct Message {
     pub tool_name: String,
     pub tool_call_id: String,
     pub tool_kind: String,
+    #[ts(type = "unknown")]
     pub arguments: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "unknown")]
     pub diff: Option<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[ts(type = "Array<{ path?: string; line?: number }>")]
     pub locations: Vec<Value>,
     pub is_error: bool,
     pub status: String,
+    #[ts(type = "Array<unknown>")]
     pub images: Vec<Value>,
     pub streaming: bool,
     /// Unix milliseconds; 0 means the native record did not expose a usable time.
+    #[ts(type = "number")]
     pub created_at: u64,
     pub raw_kind: String,
     pub source_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub optimistic_id: Option<String>,
 }
 
 impl Message {
@@ -207,8 +337,8 @@ impl Default for HostToolsPolicy {
         Self {
             read: "allow".into(),
             write: "allow".into(),
-            permission: "ask".into(),
-            allow_outside_workspace: false,
+            permission: "allow_all".into(),
+            allow_outside_workspace: true,
         }
     }
 }
@@ -229,13 +359,15 @@ impl HostToolsPolicy {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
 pub struct PendingRequest {
     pub id: String,
     pub kind: String,
     pub title: String,
     pub message: String,
+    #[ts(type = "Array<string | { optionId: string; name: string; kind?: string }>")]
     pub options: Vec<Value>,
     pub default_value: String,
 }
@@ -283,9 +415,38 @@ pub struct SessionView {
     pub history_available: bool,
     pub truncated: bool,
 }
+
+/// Settle any lingering streaming flags or unfinished tool cards when a turn ends,
+/// aborts, or crashes so UI cards never spin indefinitely.
+pub fn settle_unfinished_turn_messages(view: &mut SessionView, aborted: bool) {
+    for m in &mut view.messages {
+        m.streaming = false;
+        if m.status == "streaming" {
+            m.status = if aborted {
+                "error".into()
+            } else {
+                "completed".into()
+            };
+        }
+        if m.kind == "toolCall"
+            && matches!(m.status.as_str(), "running" | "pending" | "in_progress")
+        {
+            m.status = "error".into();
+            m.is_error = true;
+            if m.text.trim().is_empty() {
+                m.text = if aborted {
+                    "工具执行已中止".into()
+                } else {
+                    "工具执行未完成（轮次已结束）".into()
+                };
+            }
+        }
+    }
+}
+
 impl SessionView {
     pub fn new(binding: SessionBinding) -> Self {
-        let native_pi = matches!(binding.harness_id.as_str(), "pi" | "pi-rust");
+        let native_pi = super::driver::driver_for(&binding.harness_id).is_pi_family();
         // Saved settings are a preview; the runtime still validates them before sending.
         let model = binding
             .preferences

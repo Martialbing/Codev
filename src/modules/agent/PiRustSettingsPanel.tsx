@@ -15,7 +15,6 @@ import {
   SettingCard,
   SettingNote,
   SettingRow,
-  SettingSectionHeader,
 } from "@/shared/ui-primitives";
 import { toast } from "sonner";
 import { useAgentStore } from "./store";
@@ -33,14 +32,14 @@ const installStageLabels: Record<
   NonNullable<PiRustStatus["progress"]>["stage"],
   string
 > = {
-  starting: "准备安装…",
-  connecting: "正在连接下载源…",
-  downloading: "正在下载安装包…",
-  verifying: "正在校验安装包…",
-  extracting: "正在解压文件…",
-  probing: "正在启动 Pi Rust 临时版本检查进程…",
-  publishing: "正在安装 Pi Rust…",
-  cleaning: "正在清理安装暂存文件…",
+  starting: "Preparing installation…",
+  connecting: "Connecting to download source…",
+  downloading: "Downloading installer…",
+  verifying: "Verifying installer…",
+  extracting: "Extracting files…",
+  probing: "Probing Pi Rust version…",
+  publishing: "Installing Pi Rust binary…",
+  cleaning: "Cleaning up staging files…",
 };
 
 function formatBytes(value: number): string {
@@ -52,18 +51,10 @@ export function PiRustSettingsPanel() {
   const command = useAgentStore((s) => s.command);
   const installed = useAgentStore((s) =>
     s.harnesses.some(
-      (harness) => harness.id === "pi-rust" && harness.installed,
+      (harness) => harness.capabilities.installableInApp && harness.installed,
     ),
   );
   const quick = useAgentStore((s) => s.quickHarnesses);
-  const project = useAgentStore((s) =>
-    s.workspaces.find(
-      (workspace) =>
-        workspace.id === s.workspaceId && workspace.kind !== "chat",
-    ),
-  );
-  const [trustedProjects, setTrustedProjects] =
-    useState<Record<string, boolean>>();
   const [status, setStatus] = useState<PiRustStatus>();
   const [runtimeStatus, setRuntimeStatus] = useState<HarnessRuntimeStatus>();
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -107,7 +98,7 @@ export function PiRustSettingsPanel() {
     if (status?.state !== "installing") return;
     let active = true;
     const refreshProgress = () => {
-      void command<PiRustStatus>("harness.pi_rust.status")
+      void command<PiRustStatus>(HOST_OPS.piRustStatus)
         .then((result) => {
           if (active && result.state === "installing") setStatus(result);
         })
@@ -120,22 +111,6 @@ export function PiRustSettingsPanel() {
       window.clearInterval(timer);
     };
   }, [command, status?.state]);
-
-  useEffect(() => {
-    let active = true;
-    void command<{ trustedPiRustExtensions: Record<string, boolean> }>(
-      "host.policy.get",
-    )
-      .then(({ trustedPiRustExtensions }) => {
-        if (active) setTrustedProjects(trustedPiRustExtensions ?? {});
-      })
-      .catch((reason) => {
-        if (active) setError(String(reason));
-      });
-    return () => {
-      active = false;
-    };
-  }, [command]);
 
   const run = async (task: () => Promise<void>) => {
     setBusy(true);
@@ -150,7 +125,7 @@ export function PiRustSettingsPanel() {
   };
 
   const changeInstallation = (
-    operation: "harness.pi_rust.install" | "harness.pi_rust.uninstall",
+    operation: typeof HOST_OPS.piRustInstall | typeof HOST_OPS.piRustUninstall,
   ) =>
     run(async () => {
       try {
@@ -163,7 +138,12 @@ export function PiRustSettingsPanel() {
             })
             .catch(() => {});
           await checkRuntimeUpdate();
-          toast.success(`Pi Rust ${next.version} 已就绪`);
+          toast.success(
+            t("Pi Rust {version} is ready").replace(
+              "{version}",
+              next.version ?? "",
+            ),
+          );
         } else {
           setRuntimeStatus(undefined);
         }
@@ -182,43 +162,77 @@ export function PiRustSettingsPanel() {
     status?.state === "notInstalled" || status?.state === "broken";
   const latestVersion = runtimeStatus?.components[0]?.latestVersion;
   const updateAvailable = ready && runtimeStatus?.updateAvailable === true;
-  const label = t(
+  const label =
     status?.state === "installing" && status.progress
-      ? `${installStageLabels[status.progress.stage]}${
+      ? `${t(installStageLabels[status.progress.stage])}${
           status.progress.stage === "downloading"
             ? status.progress.totalBytes > 0
               ? ` ${formatBytes(status.progress.receivedBytes)} / ${formatBytes(status.progress.totalBytes)}`
               : ` ${formatBytes(status.progress.receivedBytes)}`
             : ""
         }`
-      : status
-        ? statusLabels[status.state]
-        : installed
-          ? statusLabels.ready
-          : "Loading Pi Rust installation status…",
-  );
-  const description = ready
-    ? updateAvailable && latestVersion
-      ? `${label} · 当前 ${status.version} · 可更新至 ${latestVersion}`
-      : runtimeStatus?.checkedRemote && !runtimeStatus.checkError
-        ? `${label} · ${status.version} · 已是最新`
-        : `${label} · ${status.version}`
-    : label;
+      : t(
+          status
+            ? statusLabels[status.state]
+            : installed
+              ? statusLabels.ready
+              : "Loading Pi Rust installation status…",
+        );
+  const description = ready ? undefined : label;
 
   return (
-    <section className="space-y-3">
-      <SettingSectionHeader title="运行器" />
+    <section className="space-y-4">
       <SettingCard>
+        {ready && (
+          <SettingRow
+            title={t("Integrate into Agent projects")}
+            htmlFor="pi-rust-quick-create"
+            control={
+              <Switch
+                id="pi-rust-quick-create"
+                checked={quick.includes("pi-rust")}
+                disabled={unavailable}
+                onCheckedChange={(enabled) => {
+                  const next = enabled
+                    ? [...quick, "pi-rust"]
+                    : quick.filter((id) => id !== "pi-rust");
+                  void run(() =>
+                    useAgentStore.getState().setQuickHarnesses(next),
+                  );
+                }}
+              />
+            }
+          />
+        )}
         <SettingRow
-          title="Pi Rust"
+          title={
+            <span className="inline-flex items-baseline gap-2">
+              <span>Pi Rust</span>
+              {ready && status.version && (
+                <span className="font-mono text-[11px] font-normal text-muted-foreground/70">
+                  {t("Current {version}").replace("{version}", status.version)}
+                </span>
+              )}
+            </span>
+          }
           description={description}
           control={
             <>
+              {ready &&
+                !updateAvailable &&
+                runtimeStatus?.checkedRemote &&
+                !runtimeStatus.checkError && (
+                  <span className="text-[11px] text-muted-foreground/55">
+                    {t("Already up to date")}
+                  </span>
+                )}
               {ready && (
                 <Button
-                  size="sm"
+                  size="icon-sm"
                   variant="ghost"
                   disabled={unavailable || checkingUpdate}
+                  title={t("Check for updates")}
+                  aria-label={t("Check for updates")}
                   onClick={() => void checkRuntimeUpdate()}
                 >
                   <HugeiconsIcon
@@ -226,7 +240,6 @@ export function PiRustSettingsPanel() {
                     size={13}
                     className={checkingUpdate ? "animate-spin" : undefined}
                   />
-                  检查更新
                 </Button>
               )}
               {ready && updateAvailable && status.installEnabled && (
@@ -247,7 +260,12 @@ export function PiRustSettingsPanel() {
                     void changeInstallation(HOST_OPS.piRustInstall);
                   }}
                 >
-                  {latestVersion ? `更新至 ${latestVersion}` : "更新"}
+                  {latestVersion
+                    ? t("Update to {version}").replace(
+                        "{version}",
+                        latestVersion,
+                      )
+                    : t("Update now")}
                 </Button>
               )}
               {needsInstall && status.installEnabled && (
@@ -283,77 +301,32 @@ export function PiRustSettingsPanel() {
                     disabled={unavailable}
                     onClick={() => setUninstallConfirm(true)}
                   >
-                    卸载
+                    {t("Uninstall")}
                   </Button>
                 )}
             </>
           }
         />
-        {ready && (
-          <SettingRow
-            title="加入项目与聊天快捷新建"
-            description="在项目名称与聊天栏旁显示 Pi Rust 新建会话按钮。"
-            htmlFor="pi-rust-quick-create"
-            control={
-              <Switch
-                id="pi-rust-quick-create"
-                checked={quick.includes("pi-rust")}
-                disabled={unavailable}
-                onCheckedChange={(enabled) => {
-                  const next = enabled
-                    ? [...quick, "pi-rust"]
-                    : quick.filter((id) => id !== "pi-rust");
-                  void run(() =>
-                    useAgentStore.getState().setQuickHarnesses(next),
-                  );
-                }}
-              />
-            }
-          />
-        )}
       </SettingCard>
-      {ready && project && (
-        <SettingCard>
-          <SettingRow
-            title="信任当前项目（项目技能、MCP 与扩展）"
-            description={`${project.title} · 用户全局技能（~/.agents/skills）默认已启用，独立配置目录下的 mcp.json 会自动加载 builtin:mcp。开启此项后允许发现当前项目的 .agents/skills、.pi/skills、.pi/mcp.json 与项目扩展（不继承原版 Pi 全局扩展），下次启动 Pi Rust 会话时生效。`}
-            htmlFor="pi-rust-trust-project"
-            control={
-              <Switch
-                id="pi-rust-trust-project"
-                checked={trustedProjects?.[project.cwd] === true}
-                disabled={unavailable || trustedProjects === undefined}
-                onCheckedChange={(trusted) =>
-                  void run(async () => {
-                    await command("host.policy.set", {
-                      trustWorkspaceCwd: project.cwd,
-                      trustHarnessId: "pi-rust",
-                      trusted,
-                    });
-                    setTrustedProjects((previous) => ({
-                      ...previous,
-                      [project.cwd]: trusted,
-                    }));
-                  })
-                }
-              />
-            }
-          />
-        </SettingCard>
-      )}
       {(error || status?.error) && (
         <SettingNote tone="destructive" role="alert">
           {error || status?.error}
         </SettingNote>
       )}
       {needsInstall && !status.installEnabled && (
-        <SettingNote>安装入口在独立审核窗口开放。</SettingNote>
+        <SettingNote>
+          {t("Installation is available in the standalone review window")}
+        </SettingNote>
       )}
       <Dialog open={uninstallConfirm} onOpenChange={setUninstallConfirm}>
-        <DialogContent>
-          <DialogTitle>卸载 Pi Rust</DialogTitle>
+        <DialogContent draggable className="codev-settings-surface">
+          <DialogTitle data-dialog-drag-handle="" className="cursor-grab select-none active:cursor-grabbing">
+            {t("Uninstall Pi Rust")}
+          </DialogTitle>
           <DialogDescription>
-            程序移入回收站，独立模型同步配置与会话记录保留，不影响原版 Pi。
+            {t(
+              "Move the binary to Trash while keeping synced model config and session history. Original Pi is unaffected.",
+            )}
           </DialogDescription>
           <div className="flex justify-end gap-2">
             <Button
@@ -361,17 +334,17 @@ export function PiRustSettingsPanel() {
               size="sm"
               onClick={() => setUninstallConfirm(false)}
             >
-              取消
+              {t("Cancel")}
             </Button>
             <Button
               variant="destructive"
               size="sm"
               onClick={() => {
                 setUninstallConfirm(false);
-                void changeInstallation("harness.pi_rust.uninstall");
+                void changeInstallation(HOST_OPS.piRustUninstall);
               }}
             >
-              卸载
+              {t("Uninstall")}
             </Button>
           </div>
         </DialogContent>

@@ -103,7 +103,8 @@ async fn pump(
                 // Sample completion first: if set, the ring already contains every
                 // final byte. Otherwise Exit (or another Lagged) is still pending.
                 let finished = *session.exit_code.borrow();
-                let (tail, end, truncated) = session.ring.lock().unwrap().replay_from(cursor);
+                let (tail, end, truncated) =
+                    codev_host::util::lock_or_recover(&session.ring).replay_from(cursor);
                 if truncated && data(OVERFLOW).is_err() {
                     break;
                 }
@@ -191,14 +192,6 @@ pub fn pty_has_foreground_job(
     id: u32,
 ) -> Result<bool, String> {
     Ok(session(&state, id)?.has_foreground_job())
-}
-#[tauri::command]
-pub fn pty_shell_name() -> String {
-    shell::detect_shell_name()
-}
-#[tauri::command]
-pub fn pty_list_shells() -> Vec<shell::ShellInfo> {
-    shell::list_shells()
 }
 
 #[cfg(test)]

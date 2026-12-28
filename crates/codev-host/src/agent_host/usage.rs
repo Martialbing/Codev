@@ -130,7 +130,7 @@ fn process(conn: &mut Connection, path: &Path, source: &str) -> Result<usize, St
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
         if source == "codex" && kind == "session_meta" {
             state["session"] = v.pointer("/payload/id").cloned().unwrap_or(Value::Null);
-        } else if matches!(source, "pi" | "pi-rust") && kind == "session" {
+        } else if super::driver::driver_for(source).is_pi_family() && kind == "session" {
             state["session"] = v.get("id").cloned().unwrap_or(Value::Null);
         }
         if source == "codex" && kind == "turn_context" {
@@ -412,7 +412,8 @@ fn process(conn: &mut Connection, path: &Path, source: &str) -> Result<usize, St
     }
     drop(reader);
 
-    let count = rows.len();
+    let mut count = rows.len();
+    let cutoff = (super::protocol::now() as i64).saturating_sub(codev_db::USAGE_RETENTION_SECS);
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     {
         let mut insert_stmt = tx
@@ -421,6 +422,10 @@ fn process(conn: &mut Connection, path: &Path, source: &str) -> Result<usize, St
             )
             .map_err(|e| e.to_string())?;
         for row in rows {
+            if row.timestamp > 0 && row.timestamp < cutoff {
+                count = count.saturating_sub(1);
+                continue;
+            }
             insert_stmt
                 .execute(params![
                     row.id,
@@ -499,26 +504,40 @@ pub fn sync(directory: &Path) -> Result<Value, String> {
             }
         }
     }
+    let synced_at = super::protocol::now();
+    let _ = classify_usage_purposes(&conn);
+    let _ = codev_db::prune_expired_usage_records(&conn, synced_at as i64);
     Ok(
-        json!({"updated": count, "files": scanned, "errors": errors, "syncedAt": super::protocol::now()}),
+        json!({"updated": count, "files": scanned, "errors": errors, "syncedAt": synced_at}),
     )
 }
 
-pub fn save_price(directory: &Path, value: &Value) -> Result<Value, String> {
-    let model = label(value.get("model"), "");
-    if model.is_empty() {
-        return Err("请填写模型名称".into());
+fn classify_usage_purposes(conn: &Connection) -> Result<(), String> {
+    let sessions = metadata::sessions_on(conn)?;
+    let bot_sessions: std::collections::HashSet<String> = conn
+        .prepare("SELECT active_session_id FROM agent_actors")
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()
+        })
+        .unwrap_or_default();
+    let mut stmt = conn
+        .prepare_cached("UPDATE agent_usage_records SET purpose = ?1 WHERE session_id = ?2 OR session_id = ?3")
+        .map_err(|e| e.to_string())?;
+    for s in sessions {
+        let purpose = if s.subagent.is_some() {
+            "subagent"
+        } else if bot_sessions.contains(&s.id) {
+            "bot"
+        } else if s.title.starts_with('⏰') {
+            "cron"
+        } else {
+            continue;
+        };
+        let native_id = s.native_session_id.as_deref().unwrap_or("");
+        let _ = stmt.execute(params![purpose, s.id, native_id]);
     }
-    let price = |key: &str| {
-        value
-            .get(key)
-            .and_then(Value::as_f64)
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .ok_or_else(|| format!("{key} 价格无效"))
-    };
-    let conn = open(directory)?;
-    conn.execute("INSERT INTO agent_usage_prices(model,input,output,cache_read,cache_write) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(model) DO UPDATE SET input=excluded.input,output=excluded.output,cache_read=excluded.cache_read,cache_write=excluded.cache_write",params![model,price("input")?,price("output")?,price("cacheRead")?,price("cacheWrite")?]).map_err(|e| e.to_string())?;
-    Ok(json!({"saved":true}))
+    Ok(())
 }
 
 pub fn query(directory: &Path, options: &Value) -> Result<Value, String> {
@@ -540,14 +559,14 @@ pub fn query(directory: &Path, options: &Value) -> Result<Value, String> {
         .unwrap_or(0)
         .clamp(0, 100000);
     let where_clause = "r.timestamp >= ?1 AND r.timestamp < ?2 AND (?3='' OR r.source=?3) AND (?4='' OR r.model=?4) AND (?5='' OR r.provider=?5)";
-    let cost = "COALESCE(r.reported_cost,CASE WHEN p.model IS NOT NULL THEN (r.input*p.input+r.output*p.output+r.cache_read*p.cache_read+r.cache_write*p.cache_write)/1000000.0 END)";
-    let base = "FROM agent_usage_records r LEFT JOIN agent_usage_prices p ON p.model=r.model";
+    let cost = "r.reported_cost";
+    let base = "FROM agent_usage_records r";
     let args = params![start, end, source, model, provider];
     let sql = format!("SELECT COUNT(*),COALESCE(SUM(r.input),0),COALESCE(SUM(r.output),0),COALESCE(SUM(r.cache_read),0),COALESCE(SUM(r.cache_write),0),SUM({cost}),SUM(CASE WHEN {cost} IS NULL THEN 1 ELSE 0 END) {base} WHERE {where_clause}");
     let totals = conn.query_row(&sql, args, |r| Ok(json!({"requests":r.get::<_,i64>(0)?,"input":r.get::<_,i64>(1)?,"output":r.get::<_,i64>(2)?,"cacheRead":r.get::<_,i64>(3)?,"cacheWrite":r.get::<_,i64>(4)?,"cost":r.get::<_,Option<f64>>(5)?,"unpriced":r.get::<_,Option<i64>>(6)?.unwrap_or(0)}))).map_err(|e| e.to_string())?;
-    let sql = format!("SELECT r.timestamp,r.source,r.provider,r.model,r.input,r.output,r.cache_read,r.cache_write,{cost},r.duration_ms,r.first_token_ms {base} WHERE {where_clause} ORDER BY r.timestamp DESC LIMIT 50 OFFSET ?6");
+    let sql = format!("SELECT r.timestamp,r.source,r.provider,r.model,r.input,r.output,r.cache_read,r.cache_write,{cost},r.duration_ms,r.first_token_ms,r.purpose {base} WHERE {where_clause} ORDER BY r.timestamp DESC LIMIT 50 OFFSET ?6");
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = stmt.query_map(params![start,end,source,model,provider,page*50],|r|Ok(json!({"timestamp":r.get::<_,i64>(0)?,"source":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"model":r.get::<_,String>(3)?,"input":r.get::<_,i64>(4)?,"output":r.get::<_,i64>(5)?,"cacheRead":r.get::<_,i64>(6)?,"cacheWrite":r.get::<_,i64>(7)?,"cost":r.get::<_,Option<f64>>(8)?,"durationMs":r.get::<_,Option<i64>>(9)?,"firstTokenMs":r.get::<_,Option<i64>>(10)?}))).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+    let rows = stmt.query_map(params![start,end,source,model,provider,page*50],|r|Ok(json!({"timestamp":r.get::<_,i64>(0)?,"source":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"model":r.get::<_,String>(3)?,"input":r.get::<_,i64>(4)?,"output":r.get::<_,i64>(5)?,"cacheRead":r.get::<_,i64>(6)?,"cacheWrite":r.get::<_,i64>(7)?,"cost":r.get::<_,Option<f64>>(8)?,"durationMs":r.get::<_,Option<i64>>(9)?,"firstTokenMs":r.get::<_,Option<i64>>(10)?,"purpose":r.get::<_,String>(11)?}))).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
     let interval = if options.get("interval").and_then(Value::as_str) == Some("hour") {
         3600i64
     } else {
@@ -569,14 +588,13 @@ pub fn query(directory: &Path, options: &Value) -> Result<Value, String> {
     };
     let providers = groups("r.provider")?;
     let models = groups("r.model")?;
+    let purposes = groups("r.purpose")?;
     let mut stmt = conn
         .prepare("SELECT DISTINCT model,provider,source FROM agent_usage_records ORDER BY model")
         .map_err(|e| e.to_string())?;
     let options = stmt.query_map([],|r|Ok(json!({"model":r.get::<_,String>(0)?,"provider":r.get::<_,String>(1)?,"source":r.get::<_,String>(2)?}))).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
-    let mut stmt = conn.prepare("SELECT model,input,output,cache_read,cache_write FROM agent_usage_prices ORDER BY model").map_err(|e|e.to_string())?;
-    let prices = stmt.query_map([],|r|Ok(json!({"model":r.get::<_,String>(0)?,"input":r.get::<_,f64>(1)?,"output":r.get::<_,f64>(2)?,"cacheRead":r.get::<_,f64>(3)?,"cacheWrite":r.get::<_,f64>(4)?}))).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
     Ok(
-        json!({"totals":totals,"rows":rows,"points":points,"providers":providers,"models":models,"options":options,"prices":prices}),
+        json!({"totals":totals,"rows":rows,"points":points,"providers":providers,"models":models,"purposes":purposes,"options":options,"prices":[]}),
     )
 }
 
@@ -586,25 +604,26 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn query_does_not_reseed_prices_or_mutate_database() {
+    fn query_works_without_usage_prices_table_and_prune_keeps_recent_window() {
         let dir = TempDir::new().unwrap();
         let conn = open(dir.path()).unwrap();
-        conn.execute("DELETE FROM agent_usage_prices WHERE model='gpt-5.4'", [])
-            .unwrap();
+        let now = super::super::protocol::now() as i64;
+        let old_ts = now - codev_db::USAGE_RETENTION_SECS - 10;
+        let recent_ts = now - 60;
+        conn.execute(
+            "INSERT INTO agent_usage_records(id,source,session_id,timestamp,provider,model,input,output,cache_read,cache_write,reported_cost)
+             VALUES ('old','pi','s1',?1,'p','m',10,5,0,0,0.5),
+                    ('new','pi','s1',?2,'p','m',20,10,0,0,1.25)",
+            params![old_ts, recent_ts],
+        )
+        .unwrap();
+        let deleted = codev_db::prune_expired_usage_records(&conn, now).unwrap();
+        assert_eq!(deleted, 1);
         drop(conn);
 
         let res = query(dir.path(), &json!({})).unwrap();
-        let prices = res["prices"].as_array().unwrap();
-        assert!(prices.iter().all(|p| p["model"] != "gpt-5.4"));
-
-        let conn2 = open(dir.path()).unwrap();
-        let remaining: i64 = conn2
-            .query_row(
-                "SELECT COUNT(*) FROM agent_usage_prices WHERE model='gpt-5.4'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(remaining, 0);
+        assert_eq!(res["totals"]["requests"], 1);
+        assert_eq!(res["totals"]["cost"], 1.25);
+        assert_eq!(res["prices"], json!([]));
     }
 }

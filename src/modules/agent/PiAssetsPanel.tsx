@@ -1,35 +1,41 @@
-import { useCallback, useEffect, useState } from "react";
-import { confirmDialog } from "@/lib/confirmDialog";
-import { HugeiconsIcon } from "@hugeicons/react";
-import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Button } from "@/components/ui/button";
-import {
-  RECOMMENDED_PI_PLUGINS,
-  isRecommendedPluginInstalled,
-} from "./recommendedPlugins";
+import { confirmDialog } from "@/lib/confirmDialog";
+import { useT } from "@/lib/i18n";
+import { HOST_OPS } from "@/shared/host-rpc";
 import {
   SettingCard,
   SettingNote,
   SettingRow,
   SettingSectionHeader,
+  SettingSegmentedControl,
 } from "@/shared/ui-primitives";
+import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  type AgentAssetItem,
+  AssetListCard,
+  groupAssetsBySource,
+} from "./assetListShared";
+import {
+  isRecommendedPluginInstalled,
+  RECOMMENDED_PI_PLUGINS,
+} from "./recommendedPlugins";
 import { useAgentStore } from "./store";
 
-type Asset = { name: string; path: string; source: string };
-
 export function PiAssetsPanel({ kind }: { kind: "skills" | "plugins" }) {
-  const workspaceId = useAgentStore((state) => state.workspaceId);
-  const [items, setItems] = useState<Asset[]>([]);
+  const t = useT();
+  const [items, setItems] = useState<AgentAssetItem[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [tab, setTab] = useState<"installed" | "recommended">("installed");
+  const [skillSource, setSkillSource] = useState("");
   const refresh = useCallback(async () => {
     setBusy(true);
     try {
       const result = await useAgentStore
         .getState()
-        .command<{ items: Asset[] }>("pi.assets.list", { kind, workspaceId });
+        .command<{ items: AgentAssetItem[] }>(HOST_OPS.piAssetsList, { kind });
       setItems(result.items);
       setError("");
     } catch (value) {
@@ -37,17 +43,17 @@ export function PiAssetsPanel({ kind }: { kind: "skills" | "plugins" }) {
     } finally {
       setBusy(false);
     }
-  }, [kind, workspaceId]);
+  }, [kind]);
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
   const install = async (name: string) => {
     if (
-      !(await confirmDialog(`安装插件 ${name}？`, {
-        title: "安装插件",
-        okLabel: "安装",
-        cancelLabel: "取消",
+      !(await confirmDialog(t("Install plugin {name}?").replace("{name}", name), {
+        title: t("Install plugin"),
+        okLabel: t("Install"),
+        cancelLabel: t("Cancel"),
       }))
     )
       return;
@@ -55,7 +61,7 @@ export function PiAssetsPanel({ kind }: { kind: "skills" | "plugins" }) {
     try {
       await useAgentStore
         .getState()
-        .command("pi.plugins.install", { package: name });
+        .command(HOST_OPS.piPluginsInstall, { package: name });
       await refresh();
     } catch (value) {
       setError(String(value));
@@ -63,46 +69,58 @@ export function PiAssetsPanel({ kind }: { kind: "skills" | "plugins" }) {
     }
   };
 
-  const title = kind === "skills" ? "技能" : "插件";
+  const groups = useMemo(() => groupAssetsBySource(items, t), [items, t]);
+  const activeSkillSource =
+    groups.some(([source]) => source === skillSource)
+      ? skillSource
+      : (groups[0]?.[0] ?? "");
+  const visibleItems =
+    kind === "skills" && activeSkillSource
+      ? (groups.find(([source]) => source === activeSkillSource)?.[1] ?? [])
+      : items;
+  const title = t(kind === "skills" ? "Skills" : "Plugins");
+
   return (
     <section className="space-y-4">
       <SettingSectionHeader
         title={title}
-        count={items.length}
-        description={
-          kind === "skills"
-            ? "Pi 工作区与全局技能目录清单。"
-            : "管理已安装的 Pi 扩展包，或一键安装常用推荐插件。"
-        }
         actions={
           <>
+            {kind === "skills" && groups.length > 1 && (
+              <SettingSegmentedControl
+                ariaLabel={t("Skill source")}
+                value={activeSkillSource}
+                onChange={setSkillSource}
+                options={groups.map(([source]) => ({
+                  value: source,
+                  label: source,
+                }))}
+              />
+            )}
             {kind === "plugins" && (
-              <div className="inline-flex items-center rounded-lg border border-border/75 bg-muted/40 p-0.5">
-                <Button
-                  size="xs"
-                  variant={tab === "installed" ? "secondary" : "ghost"}
-                  onClick={() => setTab("installed")}
-                >
-                  已安装
-                </Button>
-                <Button
-                  size="xs"
-                  variant={tab === "recommended" ? "secondary" : "ghost"}
-                  onClick={() => setTab("recommended")}
-                >
-                  推荐安装
-                </Button>
-              </div>
+              <SettingSegmentedControl<"installed" | "recommended">
+                ariaLabel={t("Plugin view")}
+                value={tab}
+                onChange={setTab}
+                options={[
+                  { value: "installed", label: t("Installed") },
+                  { value: "recommended", label: t("Recommended") },
+                ]}
+              />
             )}
             <Button
               size="icon-sm"
               variant="ghost"
               disabled={busy}
-              title="刷新"
-              aria-label="刷新"
+              title={t("Refresh")}
+              aria-label={t("Refresh")}
               onClick={() => void refresh()}
             >
-              <HugeiconsIcon icon={Refresh01Icon} size={15} />
+              <HugeiconsIcon
+                icon={Refresh01Icon}
+                size={14}
+                className={busy ? "animate-spin" : undefined}
+              />
             </Button>
           </>
         }
@@ -133,7 +151,7 @@ export function PiAssetsPanel({ kind }: { kind: "skills" | "plugins" }) {
                     disabled={busy || installed}
                     onClick={() => void install(plugin.package)}
                   >
-                    {installed ? "已安装" : "安装"}
+                    {installed ? t("Installed") : t("Install")}
                   </Button>
                 }
               />
@@ -142,43 +160,18 @@ export function PiAssetsPanel({ kind }: { kind: "skills" | "plugins" }) {
         </SettingCard>
       ) : (
         <>
-          {!items.length && !busy && <SettingNote>暂无{title}</SettingNote>}
-          {items.length > 0 && (
-            <SettingCard>
-              {items.map((item) => (
-                <SettingRow
-                  key={`${item.source}:${item.path}:${item.name}`}
-                  title={
-                    <span className="inline-flex flex-wrap items-center gap-1.5">
-                      <span>{item.name}</span>
-                      <span className="rounded-md border border-border/70 bg-muted/60 px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">
-                        {item.source}
-                      </span>
-                    </span>
-                  }
-                  description={
-                    item.path ? (
-                      <span className="font-mono text-[10px]">{item.path}</span>
-                    ) : undefined
-                  }
-                  control={
-                    item.path && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() =>
-                          void revealItemInDir(item.path).catch(
-                            useAgentStore.getState().report,
-                          )
-                        }
-                      >
-                        打开位置
-                      </Button>
-                    )
-                  }
-                />
-              ))}
-            </SettingCard>
+          {!items.length && !busy && (
+            <SettingNote>{t("No {title}").replace("{title}", title)}</SettingNote>
+          )}
+          {kind === "skills" ? (
+            visibleItems.length > 0 && <AssetListCard items={visibleItems} />
+          ) : (
+            groups.map(([source, groupItems]) => (
+              <div key={source} className="space-y-2">
+                <SettingSectionHeader title={source} />
+                <AssetListCard items={groupItems} />
+              </div>
+            ))
           )}
         </>
       )}

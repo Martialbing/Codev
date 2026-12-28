@@ -1,0 +1,805 @@
+/* Zero-dependency core styles shared by the standalone `bot-float` orb and main preview. */
+html[data-bot-float="true"],
+html[data-bot-float="true"] body,
+html[data-bot-float="true"] #bot-root {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+}
+
+@keyframes bot-orb-orbit-sweep {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes bot-orb-core-whisper {
+  0%, 100% {
+    opacity: 0.78;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.045);
+  }
+}
+
+@keyframes bot-orb-alert-halo {
+  0%, 100% {
+    box-shadow:
+      0 0 0 0 rgba(217, 149, 66, 0.42),
+      inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  }
+  50% {
+    box-shadow:
+      0 0 0 3px rgba(217, 149, 66, 0),
+      inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  }
+}
+
+.bot-orb-float-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100vw;
+  height: 100vh;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+}
+
+/* L1: built-in minimal matte-glass stellar-core entry */
+.bot-orb-btn {
+  --bot-orb-size: 30px;
+  --bot-orb-idle-opacity: 0.88;
+  --bot-orb-accent: var(--status-info, #8ec2e2);
+  --bot-orb-ring: #9dd0f0;
+  --bot-orb-surface: #1d2128;
+  --orb-px: 0;
+  --orb-py: 0;
+
+  box-sizing: border-box;
+  position: relative;
+  pointer-events: auto;
+  width: var(--bot-orb-size);
+  height: var(--bot-orb-size);
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  outline: none;
+  padding: 0;
+  cursor: default;
+  touch-action: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  color: rgba(226, 232, 240, 0.9);
+  background:
+    radial-gradient(
+      circle at calc(50% + var(--orb-px) * 18%) calc(42% + var(--orb-py) * 18%),
+      #2b303a 0%,
+      var(--bot-orb-surface) 62%,
+      #12151a 100%
+    );
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  transition:
+    opacity 180ms ease,
+    border-color 180ms ease,
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms ease;
+}
+
+.bot-orb-btn:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--bot-orb-accent) 60%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+html:not(.dark) .bot-orb-btn {
+  color: #334155;
+  border-color: rgba(15, 23, 42, 0.24);
+  background:
+    radial-gradient(
+      circle at calc(50% + var(--orb-px) * 18%) calc(42% + var(--orb-py) * 18%),
+      #ffffff 0%,
+      #f1f5f9 65%,
+      #e2e8f0 100%
+    );
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+.bot-orb-btn.is-idle {
+  opacity: var(--bot-orb-idle-opacity);
+}
+
+.bot-orb-btn.is-idle:hover {
+  opacity: 1;
+  border-color: color-mix(in srgb, var(--bot-orb-accent) 48%, rgba(255, 255, 255, 0.18));
+  transform: scale(1.05);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.bot-orb-btn.is-working {
+  opacity: 1;
+  color: var(--status-working, #6aab8b);
+  border-color: rgba(106, 171, 139, 0.36);
+}
+
+.bot-orb-btn.is-alert {
+  opacity: 1;
+  color: var(--status-alert, #d99542);
+  border-color: rgba(217, 149, 66, 0.52);
+  animation: bot-orb-alert-halo 2.6s ease-in-out infinite;
+}
+
+.bot-orb-btn:active,
+.bot-pet-btn:active {
+  transform: scale(0.92);
+}
+
+.bot-orb-sheen {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    circle at calc(50% + var(--orb-px) * 28%) calc(30% + var(--orb-py) * 24%),
+    rgba(255, 255, 255, 0.12) 0%,
+    transparent 56%
+  );
+  pointer-events: none;
+}
+
+.bot-orb-glyph {
+  position: relative;
+  z-index: 1;
+  transform: translate(
+    calc(var(--orb-px) * 1.4px),
+    calc(var(--orb-py) * 1.4px)
+  );
+  transition: transform 140ms ease;
+}
+
+.bot-orb-btn.is-idle .bot-orb-glyph {
+  animation: bot-orb-core-whisper 4.8s ease-in-out infinite;
+}
+
+.bot-orb-btn.is-image-avatar {
+  background: #141820;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
+}
+
+.bot-orb-image-clip {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  display: block;
+}
+
+.bot-orb-image {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  display: block;
+  pointer-events: none;
+  user-select: none;
+}
+
+.bot-orb-ring {
+  position: absolute;
+  inset: -3px;
+  width: calc(100% + 6px);
+  height: calc(100% + 6px);
+  color: var(--bot-orb-ring);
+  pointer-events: none;
+  transform-origin: center;
+  animation: bot-orb-orbit-sweep 16s linear infinite;
+}
+
+.bot-orb-btn.is-idle:hover .bot-orb-ring {
+  animation-duration: 5s;
+}
+
+.bot-orb-btn.is-working .bot-orb-ring {
+  color: var(--status-working, #6aab8b);
+  animation-duration: 2.2s;
+}
+
+.bot-orb-btn.is-alert .bot-orb-ring {
+  color: var(--status-alert, #d99542);
+  animation-duration: 7s;
+}
+
+/* L3 (Codex Pets sprite sheet): frameless transparent host with subtle ambient contrast */
+.bot-pet-btn {
+  --bot-orb-size: 44px;
+  --bot-orb-idle-opacity: 0.92;
+  box-sizing: border-box;
+  position: relative;
+  pointer-events: auto;
+  width: var(--bot-orb-size);
+  height: var(--bot-orb-size);
+  border: 0;
+  outline: none;
+  padding: 0;
+  background: transparent;
+  cursor: default;
+  touch-action: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  transition: opacity 180ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.bot-pet-btn:focus-visible {
+  outline: none;
+}
+
+.bot-pet-btn.is-idle {
+  opacity: var(--bot-orb-idle-opacity);
+}
+
+.bot-pet-btn:hover {
+  opacity: 1;
+  transform: scale(1.04);
+}
+
+.bot-sprite-frame {
+  display: block;
+  background-repeat: no-repeat;
+  pointer-events: none;
+  filter: drop-shadow(0 3px 4px rgba(0, 0, 0, 0.38));
+}
+
+/* Minimal corner indicator dot for frameless sprite pets (replaces enclosing ring) */
+.bot-pet-status-dot {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  pointer-events: none;
+  border: 1.5px solid rgba(15, 18, 24, 0.88);
+}
+
+.bot-pet-status-dot.is-working {
+  background: #34d399;
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.85);
+  animation: bot-qdots-pulse 1.3s ease-in-out infinite;
+}
+
+.bot-pet-status-dot.is-alert {
+  background: #fbbf24;
+  box-shadow: 0 0 7px rgba(251, 191, 36, 0.9);
+  animation: bot-qdots-pulse 1.0s ease-in-out infinite;
+}
+
+.bot-orb-badge {
+  box-sizing: border-box;
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #231d16;
+  color: #f3ba67;
+  border: 1px solid rgba(217, 149, 66, 0.72);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.42);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 13px;
+  text-align: center;
+  pointer-events: none;
+}
+
+html:not(.dark) .bot-orb-badge {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.45);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.14);
+}
+
+/* Built-in living programmatic SVG mascot */
+@keyframes bot-living-breathe {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-1.8px);
+  }
+}
+
+@keyframes bot-living-work-hop {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-2.4px);
+  }
+}
+
+@keyframes bot-living-alert-hop {
+  0%, 72%, 100% {
+    transform: translateY(0px);
+  }
+  82% {
+    transform: translateY(-3.2px);
+  }
+  91% {
+    transform: translateY(-0.4px);
+  }
+}
+
+@keyframes bot-living-sparkle {
+  0%, 100% {
+    opacity: 0.25;
+    transform: scale(0.75);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.25);
+  }
+}
+
+.bot-living-svg {
+  display: block;
+  overflow: visible;
+  pointer-events: none;
+  filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.28));
+}
+
+.bot-living-svg.is-idle {
+  animation: bot-living-breathe 3.4s ease-in-out infinite;
+}
+
+.bot-living-svg.is-working {
+  animation: bot-living-work-hop 1.15s ease-in-out infinite;
+}
+
+.bot-living-svg.is-alert {
+  animation: bot-living-alert-hop 2.4s ease-in-out infinite;
+}
+
+.bot-living-stop-hi {
+  stop-color: #46536b;
+}
+
+.bot-living-stop-mid {
+  stop-color: #283040;
+}
+
+.bot-living-stop-lo {
+  stop-color: #161b24;
+}
+
+.bot-living-svg.is-working .bot-living-stop-hi {
+  stop-color: #3d755c;
+}
+
+.bot-living-svg.is-working .bot-living-stop-mid {
+  stop-color: #234739;
+}
+
+.bot-living-svg.is-alert .bot-living-stop-hi {
+  stop-color: #8a5d29;
+}
+
+.bot-living-svg.is-alert .bot-living-stop-mid {
+  stop-color: #4f3518;
+}
+
+.bot-living-stroke {
+  stroke: rgba(255, 255, 255, 0.26);
+  stroke-width: 1.15;
+}
+
+.bot-living-eye {
+  fill: #e8f1fb;
+}
+
+.bot-living-mouth {
+  stroke: rgba(232, 241, 251, 0.88);
+}
+
+.bot-living-mouth-fill {
+  fill: rgba(253, 224, 171, 0.92);
+}
+
+.bot-living-cheek {
+  fill: rgba(244, 154, 174, 0.34);
+}
+
+.bot-living-spark {
+  fill: var(--status-working, #6aab8b);
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-living-sparkle 1.4s ease-in-out infinite;
+}
+
+.bot-living-spark-b {
+  animation-delay: 0.7s;
+}
+
+html:not(.dark) .bot-living-svg {
+  filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.14));
+}
+
+html:not(.dark) .bot-living-stop-hi {
+  stop-color: #ffffff;
+}
+
+html:not(.dark) .bot-living-stop-mid {
+  stop-color: #edf2f8;
+}
+
+html:not(.dark) .bot-living-stop-lo {
+  stop-color: #d6e0ec;
+}
+
+html:not(.dark) .bot-living-svg.is-working .bot-living-stop-hi {
+  stop-color: #ecfdf5;
+}
+
+html:not(.dark) .bot-living-svg.is-working .bot-living-stop-mid {
+  stop-color: #d1fae5;
+}
+
+html:not(.dark) .bot-living-svg.is-alert .bot-living-stop-hi {
+  stop-color: #fffbeb;
+}
+
+html:not(.dark) .bot-living-svg.is-alert .bot-living-stop-mid {
+  stop-color: #fde68a;
+}
+
+html:not(.dark) .bot-living-stroke {
+  stroke: rgba(30, 41, 59, 0.22);
+}
+
+html:not(.dark) .bot-living-eye {
+  fill: #1e293b;
+}
+
+html:not(.dark) .bot-living-mouth {
+  stroke: rgba(30, 41, 59, 0.82);
+}
+
+html:not(.dark) .bot-living-mouth-fill {
+  fill: #b45309;
+}
+
+html:not(.dark) .bot-living-cheek {
+  fill: rgba(244, 114, 152, 0.32);
+}
+
+@keyframes bot-plush-breathe {
+  0%, 100% {
+    transform: translateY(15%) scaleY(1);
+  }
+  50% {
+    transform: translateY(13%) scaleY(1.022);
+  }
+}
+
+@keyframes bot-plush-bulb-breath {
+  0%, 100% {
+    opacity: 0.68;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+}
+
+@keyframes bot-plush-antenna-shake {
+  0%, 100% {
+    transform: rotate(0deg);
+  }
+  20% {
+    transform: rotate(-7deg);
+  }
+  40% {
+    transform: rotate(6.5deg);
+  }
+  60% {
+    transform: rotate(-4.5deg);
+  }
+  80% {
+    transform: rotate(3deg);
+  }
+}
+
+/* Zero-Tailwind standalone layout styles for PlushBuddyRenderer (works in bot-float & main) */
+.bot-plush-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  transform-origin: 50% 88%;
+  transition: transform 180ms cubic-bezier(0.22, 1.28, 0.36, 1);
+}
+
+.bot-plush-shadow {
+  pointer-events: none;
+  position: absolute;
+  left: 22%;
+  right: 22%;
+  bottom: 2%;
+  height: 12%;
+  border-radius: 999px;
+  background: radial-gradient(ellipse, rgba(2, 6, 23, 0.46) 0%, transparent 72%);
+}
+
+.bot-plush-halo {
+  pointer-events: none;
+  position: absolute;
+  inset: 14% 10% 4%;
+  border-radius: 999px;
+}
+
+.bot-plush-layer {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.bot-plush-layer-overflow {
+  overflow: visible;
+}
+
+.bot-plush-coat {
+  pointer-events: none;
+  position: relative;
+  width: 80%;
+  height: 68%;
+  transform: translateY(15%);
+  object-fit: contain;
+  display: block;
+}
+
+.bot-plush-fallback {
+  pointer-events: none;
+  position: relative;
+  width: 68%;
+  height: 58%;
+  transform: translateY(15%);
+  border-radius: 999px;
+  display: block;
+}
+
+.bot-plush-wrap.is-idle > .bot-plush-coat {
+  animation: bot-plush-breathe 3.8s ease-in-out infinite;
+}
+
+.bot-plush-wrap.is-working > .bot-plush-coat {
+  animation: bot-plush-breathe 1.35s ease-in-out infinite;
+}
+
+.bot-plush-bulb-aura {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-plush-bulb-breath 3.2s ease-in-out infinite;
+}
+
+.bot-plush-wrap.is-working .bot-plush-bulb-aura {
+  animation-duration: 1.2s;
+}
+
+.bot-plush-wrap.is-alert .bot-plush-bulb-aura {
+  animation-duration: 0.9s;
+}
+
+.bot-plush-forehead-glow {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-plush-bulb-breath 3.2s ease-in-out infinite;
+}
+
+.bot-plush-wrap.is-working .bot-plush-forehead-glow {
+  animation-duration: 1.2s;
+}
+
+.bot-plush-wrap.is-alert .bot-plush-forehead-glow {
+  animation-duration: 0.9s;
+}
+
+.bot-plush-alert-arcs {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-plush-bulb-breath 0.9s ease-in-out infinite;
+}
+
+.bot-plush-antenna-alert {
+  transform-origin: 50px 36.5px;
+  animation: bot-plush-antenna-shake 1.4s ease-in-out infinite;
+}
+
+/* Obsidian glass Deep-Space Stellar Core (self-contained dark jewel on both light & dark desktops) */
+.bot-orb-btn.is-stellar-tech {
+  color: #cbd5e1;
+  border-color: rgba(255, 255, 255, 0.22);
+  background:
+    radial-gradient(
+      circle at calc(38% + var(--orb-px) * 16%) calc(30% + var(--orb-py) * 16%),
+      #232936 0%,
+      #12161f 58%,
+      #090b10 100%
+    );
+  box-shadow:
+    0 2px 8px rgba(2, 6, 23, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -2px 6px rgba(0, 0, 0, 0.55);
+}
+
+.bot-orb-btn.is-stellar-tech:hover {
+  border-color: rgba(186, 230, 253, 0.46);
+}
+
+.bot-orb-btn.is-stellar-tech.is-working {
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.52);
+}
+
+.bot-orb-btn.is-stellar-tech.is-alert {
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.62);
+}
+
+html:not(.dark) .bot-orb-btn.is-stellar-tech {
+  color: #cbd5e1;
+  border-color: rgba(15, 23, 42, 0.32);
+  background:
+    radial-gradient(
+      circle at calc(38% + var(--orb-px) * 16%) calc(30% + var(--orb-py) * 16%),
+      #272f3f 0%,
+      #141923 58%,
+      #0b0e14 100%
+    );
+  box-shadow:
+    0 2px 7px rgba(15, 23, 42, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+.bot-stellar-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.bot-stellar-nebula-a {
+  transform-origin: 18px 18px;
+  animation: bot-orb-orbit-sweep 11s linear infinite;
+}
+
+.bot-stellar-nebula-b {
+  transform-origin: 18px 18px;
+  animation: bot-orb-orbit-sweep 17s linear infinite reverse;
+}
+
+.bot-stellar-arc-spin {
+  transform-origin: 18px 18px;
+  animation: bot-orb-orbit-sweep 8s linear infinite;
+}
+
+.bot-stellar-svg.is-working .bot-stellar-nebula-a {
+  animation-duration: 3.4s;
+}
+
+.bot-stellar-svg.is-working .bot-stellar-nebula-b {
+  animation-duration: 5.2s;
+}
+
+.bot-stellar-svg.is-working .bot-stellar-arc-spin {
+  animation-duration: 2.2s;
+}
+
+/* Quantum Dots (Squircle optical-prism with perimeter light-trace & state choreography) */
+@keyframes bot-qdots-pulse {
+  0%, 100% {
+    opacity: 0.42;
+    transform: scale(0.84);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+}
+
+@keyframes bot-qdots-scan {
+  0%, 100% {
+    opacity: 0.24;
+    transform: scale(0.76);
+  }
+  35% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+  70% {
+    opacity: 0.45;
+    transform: scale(0.88);
+  }
+}
+
+@keyframes bot-qdots-trace {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -100;
+  }
+}
+
+.bot-qdots-svg {
+  display: block;
+  overflow: visible;
+  pointer-events: none;
+  filter: drop-shadow(0 2px 5px rgba(15, 23, 42, 0.34));
+}
+
+.bot-qdots-perimeter {
+  animation: bot-qdots-trace 7.5s linear infinite;
+}
+
+.bot-qdots-svg.is-working .bot-qdots-perimeter {
+  animation-duration: 1.85s;
+}
+
+.bot-qdots-svg.is-alert .bot-qdots-perimeter {
+  animation-duration: 3.2s;
+}
+
+.bot-qdots-node {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-qdots-pulse 2.4s ease-in-out infinite;
+}
+
+.bot-qdots-node.is-scan-work {
+  animation: bot-qdots-scan 0.88s ease-in-out infinite;
+}
+
+.bot-qdots-node.is-core-work {
+  animation: bot-qdots-pulse 0.72s ease-in-out infinite;
+}
+
+.bot-qdots-node.is-alert-glyph {
+  animation: bot-qdots-pulse 1.15s ease-in-out infinite;
+}
+
+.bot-qdots-node-muted {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot-living-svg,
+  .bot-living-spark,
+  .bot-plush-wrap > .bot-plush-coat,
+  .bot-plush-bulb-aura,
+  .bot-plush-forehead-glow,
+  .bot-plush-alert-arcs,
+  .bot-plush-antenna-alert,
+  .bot-qdots-node,
+  .bot-qdots-perimeter,
+  .bot-stellar-nebula-a,
+  .bot-stellar-nebula-b,
+  .bot-stellar-arc-spin,
+  .bot-pet-status-dot {
+    animation: none !important;
+  }
+}

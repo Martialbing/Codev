@@ -378,7 +378,10 @@ export function ForgeMarkdownEditor({
           <span className="h-0.5 w-8 rounded-full bg-border/60 transition-colors group-hover:bg-primary/70" />
         </div>
         {hiddenFileInput}
-          <div className="relative flex min-w-0 flex-1 items-end rounded border border-border/70 bg-background/70 focus-within:border-primary/60">
+          <div
+          data-glass-input=""
+          className="relative flex min-w-0 flex-1 items-end rounded border border-border/70 bg-background/70 focus-within:border-primary/60"
+        >
             <textarea
               ref={textareaRef}
               value={value}
@@ -421,6 +424,7 @@ export function ForgeMarkdownEditor({
 
   return (
     <div
+      data-glass-input=""
       data-forge-image-drop={dropId}
       className={cn(
         "rounded border border-border/70 bg-background/60 transition-colors focus-within:border-primary/60",
@@ -458,7 +462,6 @@ export function ForgeMarkdownEditor({
           />
           <span>{uploading ? "上传图片中…" : "插入图片"}</span>
         </button>
-        <span className="truncate">支持粘贴 / 拖入图片 · 右下角可拖拽调高</span>
       </div>
     </div>
   );

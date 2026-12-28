@@ -15,7 +15,7 @@ use std::{collections::HashMap, future::Future, pin::Pin, sync::{Arc, Mutex, Onc
 use ts_rs::TS;
 
 const ROUTE: &str = "/v1/browser/action";
-const GUIDE: &str = include_str!("SKILL.md");
+pub(super) const GUIDE: &str = include_str!("SKILL.md");
 const MAX_TABS: usize = 5;
 
 #[derive(Clone, Serialize, Deserialize, TS)]
@@ -71,6 +71,11 @@ pub struct BrowserOpen {
 
 #[derive(Clone)]
 pub struct Permit(Arc<AtomicBool>, Arc<String>, Arc<AtomicBool>);
+impl Default for Permit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Permit {
     pub fn new() -> Self { Self(Arc::new(AtomicBool::new(true)), Arc::new(new_id()), Arc::default()) }
     // Per-action marker shared with the UI-thread CDP call, never with the next action.
@@ -303,12 +308,7 @@ impl BrowserService {
 impl Host {
     pub(super) async fn start_browser(&self, id: &str, runtime: &Runtime, raw: &Value, existing: Option<&str>, message: &mut String) -> Result<(), String> {
         let grant = serde_json::from_value(raw.clone()).map_err(|_| "浏览器授权格式无效")?;
-        let path = self.directory.join("skills/codev-web/SKILL.md");
-        if tokio::fs::read_to_string(&path).await.ok().as_deref() != Some(GUIDE) {
-            tokio::fs::create_dir_all(path.parent().unwrap()).await.map_err(|e| e.to_string())?;
-            tokio::fs::write(&path, GUIDE).await.map_err(|e| e.to_string())?;
-        }
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = super::builtin_skill::current_exe_display()?;
         let agent = {
             let state = lock(&self.state);
             let view = state.sessions.get(id).filter(|v| v.state == "working" && v.instance_id.as_ref() == Some(&runtime.instance)).ok_or("浏览任务已过期")?;
@@ -337,8 +337,7 @@ impl Host {
             format!("当前已接入网页：{}。", current_pages.join("；"))
         };
         message.push_str(&format!(
-            "\n\n<codev-browser>\n命令入口：\"{}\" web tabs。首次操作前先读取技能文件：{}\n{}\n自主完成用户要求的全部网页操作（优先 web snapshot/find，视口外用 reveal/viewport，动态内容用 hover/wait-for，图形或跨域 iframe 用 screenshot --annotate + mouse）。\n仅在两类场景暂停请求用户介入：① 需要用户本人完成账号登录（如扫码、短信验证或未提供凭据）；② 即将执行用户未明确要求的删除数据操作。其余操作一律自主完成，不要为找按钮去下载源码。\n</codev-browser>",
-            super::metadata::display_path(&exe), super::metadata::display_path(&path), pages_line
+            "\n\n<codev-browser>\n{pages_line}\n命令入口：\"{exe}\" web help（仅登录/未授权删除时暂停请用户介入）。\n</codev-browser>"
         ));
         Ok(())
     }

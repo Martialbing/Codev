@@ -1,8 +1,6 @@
 import { useT } from "@/lib/i18n";
 import { useShallow } from "zustand/react/shallow";
-import { confirmDialog } from "@/lib/confirmDialog";
-import { STORAGE_KEYS, readJson, writeJson } from "@/lib/clientStorage";
-import { save } from "@tauri-apps/plugin-dialog";
+import { writeJson } from "@/lib/clientStorage";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   useEffect,
@@ -12,7 +10,6 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   ContextMenu,
@@ -24,13 +21,11 @@ import {
   ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
-import { COMPACT_CONTENT, COMPACT_ITEM } from "@/shared/ui-primitives";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  COMPACT_CONTENT,
+  COMPACT_ITEM,
+  writeClipboardText,
+} from "@/shared/ui-primitives";
 import { HugeiconsIcon } from "@hugeicons/react";
 import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
@@ -45,6 +40,8 @@ import {
   sortSessionsNaturally,
   type SessionManualAnchors,
 } from "@/modules/agent/sidebarOrder";
+import { sortSessionsWithBotsPinned, useBotStore } from "./bot/store";
+import type { BotBinding } from "./bot/types";
 import {
   useAgentProjectRequest,
   useWorkspaceOrganization,
@@ -57,7 +54,6 @@ import {
   useAgentProjectColorSyncEnabled,
 } from "./projectColors";
 import {
-  type AgentOrganization,
   assignAgentProjectGroup,
   dissolveAgentGroup,
   getVisibleAgentGroups,
@@ -65,11 +61,12 @@ import {
   normalizeAgentOrganization,
   reorderAgentGroups,
   resolveAgentProjectGroupId,
-  upsertAgentGroup,
 } from "./projectGroups";
 import {
-  canAcceptViewportSlot,
-  MAX_AGENT_VIEWPORTS,
+  pushAgentOrganization,
+  subscribeAgentOrganizationHostSync,
+} from "./agentOrgSync";
+import {
   notifyAgent,
   useAgentStore,
 } from "./store";
@@ -78,94 +75,26 @@ import { HarnessIcon } from "./HarnessIcon";
 import {
   isBusy,
   isChatWorkspace,
-  isPiHarness,
-  statusLabel,
   type SessionSummary,
-  type SessionView,
 } from "./types";
-
-const WS_ORDER_KEY = STORAGE_KEYS.agentWorkspaceOrder;
-const SESSION_ANCHORS_KEY = STORAGE_KEYS.agentSessionManualOrder;
-const ORGANIZATION_KEY = STORAGE_KEYS.agentProjectOrganization;
-const CHAT_GROUP_ID = "__chat__";
-const SESSION_PAGE = 5;
-const SESSION_MORE = 50;
-
-type Organization = AgentOrganization;
-
-function readOrganization(): Organization {
-  return normalizeAgentOrganization(
-    readJson<Record<string, unknown>>(ORGANIZATION_KEY, {}),
-  );
-}
-
-function readOrder(key: string): string[] {
-  const raw = readJson<unknown>(key, []);
-  return Array.isArray(raw)
-    ? raw.filter((v): v is string => typeof v === "string")
-    : [];
-}
-
-function readSessionAnchors(key: string): SessionManualAnchors {
-  const raw = readJson<unknown>(key, {});
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const result: SessionManualAnchors = {};
-  for (const [id, entry] of Object.entries(raw)) {
-    if (
-      entry &&
-      typeof entry === "object" &&
-      typeof (entry as { sortTime?: unknown }).sortTime === "number" &&
-      Number.isFinite((entry as { sortTime: number }).sortTime) &&
-      typeof (entry as { baseUpdatedAt?: unknown }).baseUpdatedAt ===
-        "number" &&
-      Number.isFinite((entry as { baseUpdatedAt: number }).baseUpdatedAt)
-    ) {
-      result[id] = {
-        sortTime: (entry as { sortTime: number }).sortTime,
-        baseUpdatedAt: (entry as { baseUpdatedAt: number }).baseUpdatedAt,
-      };
-    }
-  }
-  return result;
-}
-
-function saveSessionAnchors(key: string, anchors: SessionManualAnchors) {
-  writeJson(key, anchors);
-}
-
-function saveOrder(key: string, order: string[]) {
-  writeJson(key, order);
-}
-
-function exportSessionMarkdown(
-  view: SessionView | undefined,
-  summary: SessionSummary,
-) {
-  const title = (summary.title || "session").replace(/[\\/:*?"<>|]+/g, "_");
-  const lines: string[] = [`# ${summary.title || "Agent 会话"}`, ""];
-  for (const m of view?.messages ?? []) {
-    if (m.kind === "message") {
-      lines.push(`## ${m.role === "user" ? "用户" : "助手"}`);
-      if (m.thinking)
-        lines.push(
-          `<details><summary>思考</summary>\n\n${m.thinking}\n\n</details>`,
-        );
-      if (m.text) lines.push(m.text);
-      lines.push("");
-    } else if (m.kind === "toolCall") {
-      lines.push(`- [工具] ${m.toolName} (${m.status})`);
-    }
-  }
-  const blob = new Blob([lines.join("\n")], {
-    type: "text/markdown;charset=utf-8",
-  });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${title}.md`;
-  a.click();
-  URL.revokeObjectURL(url);
-}
+import { HOST_OPS } from "@/shared/host-rpc";
+import { AgentSidebarChatSection } from "./AgentSidebarChatSection";
+import { AgentSidebarDialogs } from "./AgentSidebarDialogs";
+import { AgentSidebarSessionRow } from "./AgentSidebarSessionRow";
+import {
+  CHAT_GROUP_ID,
+  ORGANIZATION_KEY,
+  readOrder,
+  readOrganization,
+  readSessionAnchors,
+  saveOrder,
+  saveSessionAnchors,
+  SESSION_ANCHORS_KEY,
+  SESSION_MORE,
+  SESSION_PAGE,
+  WS_ORDER_KEY,
+  type Organization,
+} from "./AgentSidebarStorage";
 
 export function AgentSidebar({
   onAdd,
@@ -212,6 +141,17 @@ export function AgentSidebar({
       quickHarnesses: s.quickHarnesses,
     })),
   );
+  const botMap = useBotStore((s) => s.bots);
+  const botEnabled = useBotStore((s) => s.botConfig.enabled);
+  const renameBot = useBotStore((s) => s.renameBot);
+  const botsBySessionId = useMemo(() => {
+    const map = new Map<string, BotBinding>();
+    if (!botEnabled) return map;
+    for (const bot of Object.values(botMap)) {
+      map.set(bot.sessionId, bot);
+    }
+    return map;
+  }, [botMap, botEnabled]);
   const [search, setSearch] = useState("");
   const [archive, setArchive] = useState(false);
   const [limits, setLimits] = useState<Record<string, number>>({});
@@ -252,6 +192,7 @@ export function AgentSidebar({
     ],
   );
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
+  const [expandedSubagents, setExpandedSubagents] = useState<Record<string, boolean>>({});
   const [groupEdit, setGroupEdit] = useState<{
     id: string;
     name: string;
@@ -278,9 +219,19 @@ export function AgentSidebar({
   );
 
   const updateOrganization = (next: Organization) => {
-    setOrganization(next);
-    writeJson(ORGANIZATION_KEY, next);
+    const normalized = normalizeAgentOrganization(next);
+    setOrganization(normalized);
+    writeJson(ORGANIZATION_KEY, normalized);
+    pushAgentOrganization(normalized);
   };
+  useEffect(
+    () =>
+      subscribeAgentOrganizationHostSync(readOrganization, (next) => {
+        setOrganization(next);
+        writeJson(ORGANIZATION_KEY, next);
+      }),
+    [],
+  );
   useEffect(
     () => () => {
       if (selectTimer.current) clearTimeout(selectTimer.current);
@@ -344,7 +295,7 @@ export function AgentSidebar({
     setRefreshing(true);
     void useAgentStore
       .getState()
-      .command("workspace.sessions.refresh")
+      .command(HOST_OPS.workspaceSessionsRefresh)
       .catch(report)
       .finally(() => setRefreshing(false));
   };
@@ -361,7 +312,7 @@ export function AgentSidebar({
     setRemoveTarget(null);
     void useAgentStore
       .getState()
-      .command("workspace.remove", { workspaceId: id })
+      .command(HOST_OPS.workspaceRemove, { workspaceId: id })
       .catch(report);
   };
 
@@ -450,11 +401,12 @@ export function AgentSidebar({
   const finishRename = (session: SessionSummary) => {
     const title = name.trim();
     setRenaming(null);
-    if (title && title !== session.title)
-      command("session.rename", { title }, session.id);
+    const boundBot = botsBySessionId.get(session.id);
+    if (title && title !== (boundBot?.displayName ?? session.title)) {
+      if (boundBot) void renameBot(boundBot.id, title).catch(report);
+      else command(HOST_OPS.sessionRename, { title }, session.id);
+    }
   };
-  const loadSession = (id: string) =>
-    useAgentStore.getState().command<SessionView>("session.open", {}, id);
 
   const matchesSearch = (s: SessionSummary) => {
     const query = search.toLowerCase();
@@ -472,13 +424,41 @@ export function AgentSidebar({
     );
   };
 
+  const childrenByParent = useMemo(() => {
+    const map = new Map<string, SessionSummary[]>();
+    for (const s of Object.values(sessions)) {
+      if (s.archived) continue;
+      const parentId =
+        s.subagent && !s.subagent.promoted
+          ? s.subagent.originParentSessionId
+          : null;
+      if (!parentId || !sessions[parentId] || sessions[parentId].archived) continue;
+      const list = map.get(parentId) ?? [];
+      list.push(s);
+      map.set(parentId, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => (a.subagent?.agentName ?? a.title).localeCompare(b.subagent?.agentName ?? b.title));
+    }
+    return map;
+  }, [sessions]);
+
   const rows = useMemo(
     () =>
-      sortSessionsNaturally(
-        Object.values(sessions).filter((s) => !s.archived && matchesSearch(s)),
+      sortSessionsWithBotsPinned(
+        Object.values(sessions).filter(
+          (s) =>
+            !s.archived &&
+            (!s.subagent ||
+              s.subagent.promoted ||
+              !sessions[s.subagent.originParentSessionId] ||
+              sessions[s.subagent.originParentSessionId].archived) &&
+            matchesSearch(s),
+        ),
         sessionAnchors,
+        botsBySessionId,
       ),
-    [sessions, search, sessionAnchors, workspaces],
+    [sessions, search, sessionAnchors, workspaces, botsBySessionId],
   );
 
   const activeProjectIds = useMemo(() => {
@@ -777,7 +757,8 @@ export function AgentSidebar({
         : !isChatSession(sessions[id ?? ""]) &&
           sessions[id ?? ""]?.workspaceId ===
             sessions[cur.id]?.workspaceId) &&
-      sessions[id ?? ""]?.pinned === sessions[cur.id]?.pinned;
+      sessions[id ?? ""]?.pinned === sessions[cur.id]?.pinned &&
+      botsBySessionId.has(cur.id) === botsBySessionId.has(id ?? "");
     if (hit && id && id !== cur.id && sameContainer) {
       const rect = hit.getBoundingClientRect();
       setDropTarget({
@@ -854,7 +835,8 @@ export function AgentSidebar({
           (draggedChat
             ? !targetChat
             : targetChat || sessions[targetId]?.workspaceId !== workspace) ||
-          sessions[targetId]?.pinned !== sessions[cur.id]?.pinned
+          sessions[targetId]?.pinned !== sessions[cur.id]?.pinned ||
+          botsBySessionId.has(cur.id) !== botsBySessionId.has(targetId)
         )
           return;
         const limitKey = draggedChat ? CHAT_GROUP_ID : workspace;
@@ -908,279 +890,56 @@ export function AgentSidebar({
     }
   };
 
-  const renderSessionRow = (session: SessionSummary) => {
-    const liveSession = views[session.id] ?? session;
-    return (
-      <ContextMenu key={session.id}>
-        <ContextMenuTrigger asChild>
-          <div
-            className={`agent-session-row ${session.id === selected ? "is-selected" : ""} ${dropTarget?.kind === "session" && dropTarget.id === session.id ? (dropTarget.after ? "agent-drop-after" : "agent-drop-before") : ""}`}
-            data-agent-session-row={session.id}
-            onContextMenu={() => {
-              if (selectTimer.current) clearTimeout(selectTimer.current);
-              selectTimer.current = null;
-            }}
-          >
-            {renaming === session.id ? (
-              <form
-                className="flex min-w-0 flex-1"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  finishRename(session);
-                }}
-              >
-                <Input
-                  autoFocus
-                  aria-label="重命名会话"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  onBlur={() => finishRename(session)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") setRenaming(null);
-                  }}
-                  className="h-6 text-xs!"
-                />
-              </form>
-            ) : (
-              <button
-                type="button"
-                className="agent-session-select"
-                onPointerDown={(e) =>
-                  startPointerReorder(e, "session", session.id)
-                }
-                onPointerMove={movePointerReorder}
-                onPointerUp={endPointerReorder}
-                onPointerCancel={cancelPointerReorder}
-                onLostPointerCapture={cancelPointerReorder}
-                onDoubleClick={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  if (selectTimer.current) clearTimeout(selectTimer.current);
-                  selectTimer.current = null;
-                  setRenaming(session.id);
-                  setName(session.title);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "F2") {
-                    e.preventDefault();
-                    if (selectTimer.current) clearTimeout(selectTimer.current);
-                    selectTimer.current = null;
-                    setRenaming(session.id);
-                    setName(session.title);
-                  }
-                }}
-                onClick={() => {
-                  if (suppressClick.current) {
-                    suppressClick.current = false;
-                    return;
-                  }
-                  if (selectTimer.current) clearTimeout(selectTimer.current);
-                  selectTimer.current = setTimeout(() => {
-                    selectTimer.current = null;
-                    choose(session);
-                  }, 220);
-                }}
-                title={`${session.title}\n${harnesses.find((h) => h.id === session.harnessId)?.displayName ?? session.harnessId} · ${statusLabel(liveSession.state)}\n可拖拽排序或拖入视口；双击或 F2 重命名`}
-              >
-                <span
-                  role="img"
-                  aria-label={
-                    views[session.id]?.pendingRequests?.length
-                      ? "等待输入"
-                      : isBusy(liveSession)
-                        ? "运行中"
-                        : unread.includes(session.id)
-                          ? "已完成，待查看"
-                          : "就绪"
-                  }
-                  className={`agent-state-dot ${views[session.id]?.pendingRequests?.length ? "is-waiting" : isBusy(liveSession) ? "is-working" : unread.includes(session.id) ? "is-unread" : ""}`}
-                />
-                <HarnessIcon
-                  harnessId={session.harnessId}
-                  harness={harnesses.find((h) => h.id === session.harnessId)}
-                  readOnly={session.readOnly}
-                  size={14}
-                />
-                <span className="min-w-0 flex-1 truncate">
-                  {session.pinned ? "· " : ""}
-                  {session.title || "新会话"}
-                </span>
-              </button>
-            )}
-          </div>
-        </ContextMenuTrigger>
-        <ContextMenuContent className={COMPACT_CONTENT}>
-          <ContextMenuItem
-            className={COMPACT_ITEM}
-            onSelect={() => {
-              setRenaming(session.id);
-              setName(session.title);
-            }}
-          >
-            重命名
-          </ContextMenuItem>
-          {(views[session.id]?.capabilities.supportsFork ??
-            harnesses.find((h) => h.id === session.harnessId)?.capabilities
-              .supportsFork ??
-            isPiHarness(session.harnessId)) &&
-            !session.readOnly && (
-              <ContextMenuItem
-                className={COMPACT_ITEM}
-                disabled={isBusy(liveSession)}
-                onSelect={() => {
-                  const state = useAgentStore.getState();
-                  if (!canAcceptViewportSlot(state.slots)) {
-                    notifyAgent(
-                      `最多支持 ${MAX_AGENT_VIEWPORTS} 个视口，请先清空或关闭一个视口后再分叉`,
-                      "info",
-                    );
-                    return;
-                  }
-                  void loadSession(session.id)
-                    .then(() =>
-                      useAgentStore
-                        .getState()
-                        .command<SessionView>("session.fork", {}, session.id),
-                    )
-                    .then((view) => {
-                      useAgentStore.setState((state) => ({
-                        sessions: {
-                          ...state.sessions,
-                          [view.id]: view,
-                        },
-                        views: {
-                          ...state.views,
-                          [view.id]: view,
-                        },
-                      }));
-                      return useAgentStore.getState().select(view.id);
-                    })
-                    .catch(report);
-                }}
-              >
-                分叉线程
-              </ContextMenuItem>
-            )}
-          {!mobile && (
-            <ContextMenuItem
-              className={COMPACT_ITEM}
-              onSelect={() =>
-                void loadSession(session.id)
-                  .then((view) => {
-                    if (!view.nativeSessionPath)
-                      throw new Error("当前线程没有本地会话路径");
-                    return navigator.clipboard.writeText(
-                      view.nativeSessionPath,
-                    );
-                  })
-                  .catch(report)
-              }
-            >
-              复制会话路径
-            </ContextMenuItem>
-          )}
-          <ContextMenuItem
-            className={COMPACT_ITEM}
-            onSelect={() =>
-              void loadSession(session.id)
-                .then((view) => exportSessionMarkdown(view, session))
-                .catch(report)
-            }
-          >
-            导出 Markdown
-          </ContextMenuItem>
-          {!mobile && isPiHarness(session.harnessId) && (
-            <ContextMenuItem
-              className={COMPACT_ITEM}
-              onSelect={() =>
-                void (async () => {
-                  const title = (session.title || "Pi 会话").replace(
-                    /[\\/:*?"<>|]/g,
-                    "_",
-                  );
-                  const outputPath = await save({
-                    title: "导出完整 Pi 会话",
-                    defaultPath: `${title}.html`,
-                    filters: [{ name: "网页", extensions: ["html"] }],
-                  });
-                  if (!outputPath) return;
-                  await useAgentStore
-                    .getState()
-                    .command("session.export_html", { outputPath }, session.id);
-                  notifyAgent("已导出完整 Pi 会话");
-                })().catch(report)
-              }
-            >
-              导出完整网页
-            </ContextMenuItem>
-          )}
-          <ContextMenuSeparator className="my-0.5" />
-          <ContextMenuItem
-            className={COMPACT_ITEM}
-            onSelect={() =>
-              command("session.pin", { value: !session.pinned }, session.id)
-            }
-          >
-            {session.pinned ? "取消置顶" : "置顶"}
-          </ContextMenuItem>
-          <ContextMenuItem
-            className={COMPACT_ITEM}
-            disabled={isBusy(liveSession)}
-            onSelect={() =>
-              command(
-                "session.archive",
-                { value: !session.archived },
-                session.id,
-              )
-            }
-          >
-            {session.archived ? "恢复线程" : "归档线程"}
-          </ContextMenuItem>
-          <ContextMenuItem
-            className={COMPACT_ITEM}
-            onSelect={() => {
-              const run = () =>
-                command(
-                  "session.close",
-                  isBusy(liveSession) ? { force: true } : {},
-                  session.id,
-                );
-              if (!isBusy(liveSession)) {
-                run();
-                return;
-              }
-              void confirmDialog("该线程正在运行，确定要断开并终止任务吗？", {
-                title: "终止任务",
-                kind: "warning",
-                okLabel: "强制断开",
-                cancelLabel: "取消",
-              }).then((confirmed) => {
-                if (confirmed) run();
-              });
-            }}
-          >
-            {isBusy(liveSession) ? "强制断开并终止任务" : "断开代理进程"}
-          </ContextMenuItem>
-          <ContextMenuItem
-            className={`${COMPACT_ITEM} text-destructive`}
-            disabled={isBusy(liveSession)}
-            onSelect={() => {
-              void confirmDialog(`确认永久删除「${session.title}」？`, {
-                title: "删除线程",
-                kind: "warning",
-                okLabel: "删除",
-                cancelLabel: "取消",
-              }).then((confirmed) => {
-                if (confirmed) command("session.delete", {}, session.id);
-              });
-            }}
-          >
-            删除线程
-          </ContextMenuItem>
-        </ContextMenuContent>
-      </ContextMenu>
-    );
-  };
+  const slots = useAgentStore((s) => s.slots);
+  const renderSessionRow = (session: SessionSummary) => (
+    <AgentSidebarSessionRow
+      key={session.id}
+      session={session}
+      liveSession={views[session.id] ?? session}
+      boundBot={botsBySessionId.get(session.id)}
+      childList={childrenByParent.get(session.id) ?? []}
+      childrenByParent={childrenByParent}
+      subagentsExpanded={!!expandedSubagents[session.id]}
+      onToggleSubagents={() =>
+        setExpandedSubagents((cur) => ({
+          ...cur,
+          [session.id]: !cur[session.id],
+        }))
+      }
+      onExpandSubagents={() =>
+        setExpandedSubagents((cur) => ({ ...cur, [session.id]: true }))
+      }
+      views={views}
+      harnesses={harnesses}
+      selected={selected}
+      slots={slots}
+      unread={unread}
+      mobile={mobile}
+      dropClass={
+        dropTarget?.kind === "session" && dropTarget.id === session.id
+          ? dropTarget.after
+            ? "agent-drop-after"
+            : "agent-drop-before"
+          : ""
+      }
+      renaming={renaming === session.id}
+      renameValue={name}
+      onRenameChange={setName}
+      onRenameStart={(initial) => {
+        setRenaming(session.id);
+        setName(initial);
+      }}
+      onRenameCancel={() => setRenaming(null)}
+      onRenameSubmit={() => finishRename(session)}
+      selectTimerRef={selectTimer}
+      suppressClickRef={suppressClick}
+      onChoose={choose}
+      onPointerDown={(e) => startPointerReorder(e, "session", session.id)}
+      onPointerMove={movePointerReorder}
+      onPointerUp={endPointerReorder}
+      onPointerCancel={cancelPointerReorder}
+    />
+  );
 
   return (
     <aside className="agent-sidebar">
@@ -1417,7 +1176,7 @@ export function AgentSidebar({
                                 );
                                 if (
                                   !harness ||
-                                  (id === "pi-rust" && !harness.installed)
+                                  (harness.capabilities.installableInApp && !harness.installed)
                                 )
                                   return null;
                                 return (
@@ -1466,7 +1225,7 @@ export function AgentSidebar({
                         </ContextMenuTrigger>
                         <ContextMenuContent className={COMPACT_CONTENT}>
                           {harnesses
-                            .filter((harness) => harness.id === "pi-rust")
+                            .filter((harness) => harness.capabilities.installableInApp)
                             .map((harness) => (
                               <ContextMenuItem
                                 key={harness.id}
@@ -1591,9 +1350,9 @@ export function AgentSidebar({
                           <ContextMenuItem
                             className={COMPACT_ITEM}
                             onSelect={() =>
-                              void navigator.clipboard
-                                .writeText(workspace.cwd)
-                                .catch(report)
+                              void writeClipboardText(workspace.cwd).catch(
+                                report,
+                              )
                             }
                           >
                             复制路径
@@ -1640,113 +1399,35 @@ export function AgentSidebar({
         {!workspaces.some((w) => !isChatWorkspace(w)) && (
           <div className="agent-sidebar-empty">点击上方文件夹图标添加工作目录。</div>
         )}
-        <section className="agent-project-group" data-agent-chat-section="">
-          <ContextMenu>
-            <ContextMenuTrigger asChild>
-              <div
-                className={`agent-sidebar-root agent-chat-heading ${!chatOpen && hasActiveChat ? "is-live" : ""}`}
-              >
-                <button
-                  type="button"
-                  className="agent-group-toggle"
-                  aria-expanded={!collapsedGroups.includes(CHAT_GROUP_ID)}
-                  onClick={() =>
-                    setCollapsedGroups((current) =>
-                      current.includes(CHAT_GROUP_ID)
-                        ? current.filter((id) => id !== CHAT_GROUP_ID)
-                        : [...current, CHAT_GROUP_ID],
-                    )
-                  }
-                >
-                  <HugeiconsIcon
-                    icon={
-                      collapsedGroups.includes(CHAT_GROUP_ID)
-                        ? ArrowRight01Icon
-                        : ArrowDown01Icon
-                    }
-                    size={12}
-                  />
-                  <span className="truncate">聊天</span>
-                  {!chatOpen && hasActiveChat && (
-                    <span
-                      role="img"
-                      aria-label="聊天运行中"
-                      className="agent-state-dot is-working agent-project-activity"
-                    />
-                  )}
-                </button>
-                <div className="agent-project-actions">
-                  {quickHarnesses.map((id) => {
-                    const harness = harnesses.find((item) => item.id === id);
-                    if (!harness || (id === "pi-rust" && !harness.installed))
-                      return null;
-                    return (
-                      <button
-                        type="button"
-                        key={id}
-                        disabled={creating}
-                        title={`使用 ${harness.displayName} 新建聊天`}
-                        aria-label={`使用 ${harness.displayName} 新建聊天`}
-                        onClick={() => startChatSession(id)}
-                      >
-                        <HarnessIcon harnessId={id} harness={harness} />
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </ContextMenuTrigger>
-            <ContextMenuContent className={COMPACT_CONTENT}>
-              {harnesses.map((harness) => (
-                <ContextMenuItem
-                  key={harness.id}
-                  className={COMPACT_ITEM}
-                  disabled={
-                    creating ||
-                    (mobile && harness.id === "pi-rust" && !harness.installed)
-                  }
-                  onSelect={() => {
-                    if (harness.id === "pi-rust" && !harness.installed)
-                      onPiRustSettings?.();
-                    else startChatSession(harness.id);
-                  }}
-                >
-                  <HarnessIcon harnessId={harness.id} harness={harness} />
-                  {harness.id === "pi-rust" && !harness.installed
-                    ? mobile
-                      ? "配置 Pi Rust（需桌面端安装）"
-                      : "配置 Pi Rust"
-                    : `使用 ${harness.displayName} 新建聊天`}
-                </ContextMenuItem>
-              ))}
-            </ContextMenuContent>
-          </ContextMenu>
-          {chatOpen && (
-            <>
-              {!chatRows.length && (
-                <p className="agent-sidebar-empty">
-                  {search ? "暂无匹配聊天" : "暂无聊天，悬停选择代理开始"}
-                </p>
-              )}
-              {chatVisible.map(renderSessionRow)}
-              {chatRows.length > chatVisible.length && (
-                <button
-                  type="button"
-                  className="agent-sidebar-empty"
-                  onClick={() =>
-                    setLimits((s) => ({
-                      ...s,
-                      [CHAT_GROUP_ID]:
-                        (s[CHAT_GROUP_ID] ?? SESSION_PAGE) + SESSION_MORE,
-                    }))
-                  }
-                >
-                  显示更多（{chatRows.length - chatVisible.length}）
-                </button>
-              )}
-            </>
-          )}
-        </section>
+        <AgentSidebarChatSection
+          collapsed={collapsedGroups.includes(CHAT_GROUP_ID)}
+          onToggleCollapse={() =>
+            setCollapsedGroups((current) =>
+              current.includes(CHAT_GROUP_ID)
+                ? current.filter((id) => id !== CHAT_GROUP_ID)
+                : [...current, CHAT_GROUP_ID],
+            )
+          }
+          chatOpen={chatOpen}
+          hasActiveChat={hasActiveChat}
+          quickHarnesses={quickHarnesses}
+          harnesses={harnesses}
+          creating={creating}
+          mobile={mobile}
+          search={search}
+          chatRows={chatRows}
+          chatVisible={chatVisible}
+          renderSessionRow={renderSessionRow}
+          onStartChatSession={startChatSession}
+          onPiRustSettings={onPiRustSettings}
+          onShowMore={() =>
+            setLimits((s) => ({
+              ...s,
+              [CHAT_GROUP_ID]:
+                (s[CHAT_GROUP_ID] ?? SESSION_PAGE) + SESSION_MORE,
+            }))
+          }
+        />
         <ArchivedSessionsSection
           archive={archive}
           onToggleArchive={() => setArchive(!archive)}
@@ -1759,88 +1440,20 @@ export function AgentSidebar({
           selected={selected}
           onChoose={choose}
           onRestore={(sessionId) =>
-            command("session.archive", { value: false }, sessionId)
+            command(HOST_OPS.sessionArchive, { value: false }, sessionId)
           }
-          onDelete={(sessionId) => command("session.delete", {}, sessionId)}
+          onDelete={(sessionId) => command(HOST_OPS.sessionDelete, {}, sessionId)}
         />
       </div>
-      <Dialog
-        open={!!removeTarget}
-        onOpenChange={(open) => {
-          if (!open) setRemoveTarget(null);
-        }}
-      >
-        <DialogContent className="sm:max-w-sm" showCloseButton={false}>
-          <DialogTitle>移除项目“{removeTarget?.title}”？</DialogTitle>
-          <DialogDescription>
-            仅从 Agent 侧边栏移除该项目，不会删除本地目录或任何会话文件。
-          </DialogDescription>
-          <div className="mt-2 flex justify-end gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => setRemoveTarget(null)}
-            >
-              取消
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              onClick={confirmRemoveWorkspace}
-            >
-              仅移除
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-      <Dialog
-        open={!!groupEdit}
-        onOpenChange={(open) => {
-          if (!open) setGroupEdit(null);
-        }}
-      >
-        <DialogContent showCloseButton={false}>
-          <DialogTitle>
-            {organization.groups.some((group) => group.id === groupEdit?.id)
-              ? "重命名组"
-              : "新建组"}
-          </DialogTitle>
-          <DialogDescription>将项目整理到组中。</DialogDescription>
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (!groupEdit?.name.trim()) return;
-              const value = { ...groupEdit, name: groupEdit.name.trim() };
-              updateOrganization(upsertAgentGroup(organization, value));
-              setGroupEdit(null);
-            }}
-          >
-            <Input
-              autoFocus
-              aria-label="组名称"
-              value={groupEdit?.name ?? ""}
-              onChange={(event) =>
-                setGroupEdit((current) =>
-                  current ? { ...current, name: event.target.value } : current,
-                )
-              }
-            />
-            <div className="mt-4 flex justify-end gap-2">
-              <Button
-                type="button"
-                variant="ghost"
-                onClick={() => setGroupEdit(null)}
-              >
-                取消
-              </Button>
-              <Button type="submit" disabled={!groupEdit?.name.trim()}>
-                保存
-              </Button>
-            </div>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <AgentSidebarDialogs
+        removeTarget={removeTarget}
+        onCloseRemove={() => setRemoveTarget(null)}
+        onConfirmRemove={confirmRemoveWorkspace}
+        groupEdit={groupEdit}
+        onChangeGroupEdit={setGroupEdit}
+        organization={organization}
+        onUpdateOrganization={updateOrganization}
+      />
     </aside>
   );
 }

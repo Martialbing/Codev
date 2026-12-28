@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub use codev_host::workspace::WorkspaceRegistry;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 // `None` means "use bootstrapped default". `Some` is canonicalized to defeat
 // symlink/`..` traversal and must sit under an authorized root.
@@ -76,23 +76,33 @@ pub fn bootstrap_registry(registry: &WorkspaceRegistry) {
 
 #[tauri::command]
 pub async fn workspace_authorize(
+    app: tauri::AppHandle,
     path: String,
     workspace: Option<WorkspaceEnv>,
-    registry: tauri::State<'_, WorkspaceRegistry>,
 ) -> Result<String, String> {
-    let workspace = WorkspaceEnv::from_option(workspace);
-    let resolved = resolve_path(&path, &workspace);
-    let canonical = registry.authorize(&resolved).map_err(|e| e.to_string())?;
-    Ok(crate::modules::fs::to_canon(&canonical))
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let registry = app.state::<WorkspaceRegistry>();
+        let workspace = WorkspaceEnv::from_option(workspace);
+        let resolved = resolve_path(&path, &workspace);
+        let canonical = registry.authorize(&resolved).map_err(|e| e.to_string())?;
+        Ok(crate::modules::fs::to_canon(&canonical))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn workspace_current_dir(
-    registry: tauri::State<'_, WorkspaceRegistry>,
-) -> Result<String, String> {
-    let launch = resolve_launch_dir();
-    let canonical = registry.authorize(&launch).map_err(|e| e.to_string())?;
-    Ok(crate::modules::fs::to_canon(&canonical))
+pub async fn workspace_current_dir(app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let registry = app.state::<WorkspaceRegistry>();
+        let launch = resolve_launch_dir();
+        let canonical = registry.authorize(&launch).map_err(|e| e.to_string())?;
+        Ok(crate::modules::fs::to_canon(&canonical))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // Snapshotted once at app startup so the live `current_dir()` drifting later
@@ -243,140 +253,18 @@ fn compute_appimage_env_overrides(
     out
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum WorkspaceEnv {
-    #[default]
-    Local,
-    Wsl {
-        distro: String,
-    },
-}
-
-impl WorkspaceEnv {
-    pub fn from_option(workspace: Option<Self>) -> Self {
-        workspace.unwrap_or_default()
-    }
-
-    pub fn is_wsl(&self) -> bool {
-        matches!(self, Self::Wsl { .. })
-    }
-}
+pub use codev_host::workspace::{resolve_path, WorkspaceEnv};
+#[cfg(windows)]
+pub use codev_host::workspace::{
+    is_safe_distro_name, validate_wsl_distro_name, wsl_drvfs_to_windows, wsl_path_to_host,
+    wsl_path_to_unc,
+};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct WslDistro {
     pub name: String,
     pub default: bool,
     pub running: bool,
-}
-
-#[cfg(windows)]
-pub fn resolve_path(path: &str, workspace: &WorkspaceEnv) -> PathBuf {
-    match workspace {
-        WorkspaceEnv::Local => {
-            // A bare drive letter ("C:") is a drive-relative path on Windows;
-            // normalize to the drive root so fs commands always see an
-            // absolute path (read_dir("C:") is not the drive root).
-            if is_drive_letter_path(path) {
-                return PathBuf::from(format!("{path}/"));
-            }
-            PathBuf::from(path)
-        }
-        WorkspaceEnv::Wsl { distro } => wsl_path_to_host(distro, path),
-    }
-}
-
-/// True for Windows drive-letter paths: exactly one alphabetic char + `:`.
-#[cfg(windows)]
-fn is_drive_letter_path(path: &str) -> bool {
-    let mut chars = path.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
-        && chars.next() == Some(':')
-        && chars.next().is_none()
-}
-
-#[cfg(not(windows))]
-pub fn resolve_path(path: &str, _workspace: &WorkspaceEnv) -> PathBuf {
-    PathBuf::from(path)
-}
-
-/// True for WSL distro names safe to splice into a UNC path. Real WSL distros
-/// are alphanumeric with `.`, `_`, `-` separators (e.g. `Ubuntu-22.04`). Reject
-/// anything that could traverse out of the `\\wsl.localhost\<distro>\` prefix
-/// (`..`, `\`, `/`, `:`, `?`, `*`, control bytes) or empty names.
-#[cfg(windows)]
-fn is_safe_distro_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 255 {
-        return false;
-    }
-    if name == "." || name == ".." || name.starts_with('.') {
-        return false;
-    }
-    name.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
-        && !name.contains("..")
-}
-
-#[cfg(windows)]
-pub(crate) fn validate_wsl_distro_name(distro: &str) -> Result<(), String> {
-    if is_safe_distro_name(distro) {
-        Ok(())
-    } else {
-        Err(format!("unsafe WSL distro name: {distro}"))
-    }
-}
-
-#[cfg(windows)]
-fn wsl_drvfs_to_windows(path: &str) -> Option<PathBuf> {
-    let normalized = path.replace('\\', "/");
-    let rest = normalized.strip_prefix("/mnt/")?;
-    let mut parts = rest.splitn(2, '/');
-    let drive = parts.next()?;
-    if drive.len() != 1 {
-        return None;
-    }
-    let drive = drive.chars().next()?;
-    if !drive.is_ascii_alphabetic() {
-        return None;
-    }
-    let suffix = parts.next().unwrap_or("").replace('/', "\\");
-    let mut host = format!("{}:\\", drive.to_ascii_uppercase());
-    if !suffix.is_empty() {
-        host.push_str(&suffix);
-    }
-    Some(PathBuf::from(host))
-}
-
-#[cfg(windows)]
-pub fn wsl_path_to_unc(distro: &str, path: &str) -> PathBuf {
-    // Defense-in-depth: refuse to construct a UNC path with a distro name that
-    // could escape the WSL share root via `..`, `\`, or other path metachars.
-    // Returns a clearly-invalid path that downstream `is_dir()`/`metadata()`
-    // checks will reject. The webview's distro list comes from `wsl.exe --list`
-    // and is normally trustworthy, but a locally-registered malicious distro
-    // can name itself with traversal characters; this filter blocks that.
-    if !is_safe_distro_name(distro) {
-        return PathBuf::from(r"\\wsl.localhost\__codev_invalid_distro__");
-    }
-    let normalized = path.replace('\\', "/");
-    let trimmed = normalized.trim_start_matches('/');
-    let primary = PathBuf::from(format!(
-        r"\\wsl.localhost\{}\{}",
-        distro,
-        trimmed.replace('/', r"\")
-    ));
-    if primary.exists() {
-        return primary;
-    }
-    PathBuf::from(format!(r"\\wsl$\{}\{}", distro, trimmed.replace('/', r"\")))
-}
-
-#[cfg(windows)]
-pub fn wsl_path_to_host(distro: &str, path: &str) -> PathBuf {
-    // `/mnt/<drive>` is drvfs-backed Windows storage. Accessing it through the
-    // WSL UNC share can return "Access is denied" on Windows even though the
-    // same path is readable inside WSL. Use the native drive path instead.
-    wsl_drvfs_to_windows(path).unwrap_or_else(|| wsl_path_to_unc(distro, path))
 }
 
 #[cfg(windows)]
@@ -504,29 +392,7 @@ pub async fn wsl_list_distros() -> Result<Vec<WslDistro>, String> {
     }
 }
 
-#[tauri::command]
-pub async fn wsl_default_distro() -> Result<Option<String>, String> {
-    #[cfg(not(windows))]
-    {
-        Ok(None)
-    }
-    #[cfg(windows)]
-    {
-        tauri::async_runtime::spawn_blocking(|| {
-            let distros = list_distros_blocking()?;
-            Ok(distros
-                .iter()
-                .find(|d| d.default)
-                .map(|d| d.name.clone())
-                .or_else(|| distros.first().map(|d| d.name.clone())))
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    }
-}
-
-#[tauri::command]
-pub fn wsl_home(distro: String) -> Result<String, String> {
+pub fn wsl_home_sync(distro: &str) -> Result<String, String> {
     #[cfg(not(windows))]
     {
         let _ = distro;
@@ -534,7 +400,7 @@ pub fn wsl_home(distro: String) -> Result<String, String> {
     }
     #[cfg(windows)]
     {
-        let out = run_wsl_sh(&distro, "printf %s \"$HOME\"")?;
+        let out = run_wsl_sh(distro, "printf %s \"$HOME\"")?;
         let home = normalize_wsl_value(out, "");
         if home.is_empty() {
             Err(format!("could not resolve WSL home for {distro}"))
@@ -542,6 +408,13 @@ pub fn wsl_home(distro: String) -> Result<String, String> {
             Ok(home)
         }
     }
+}
+
+#[tauri::command]
+pub async fn wsl_home(distro: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || wsl_home_sync(&distro))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(windows)]

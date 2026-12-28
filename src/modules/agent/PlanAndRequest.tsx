@@ -6,6 +6,7 @@ import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
 import FileValidationIcon from "@hugeicons/core-free-icons/FileValidationIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { HOST_OPS } from "@/shared/host-rpc";
 import { useAgentStore } from "./store";
 import {
   formatCompactPathParts,
@@ -385,7 +386,9 @@ export function StructuredRequestCard({
     void useAgentStore
       .getState()
       .command(
-        request.kind === "permission" ? "permission.respond" : "extension.respond",
+        request.kind === "permission"
+          ? HOST_OPS.permissionRespond
+          : HOST_OPS.extensionRespond,
         { id: request.id, ...(payload as object) },
         session.id,
       )
@@ -395,12 +398,15 @@ export function StructuredRequestCard({
       });
   };
   const isFsWrite = request.id.startsWith("fs-write:");
+  const isElicitation = request.id.startsWith("elicitation:");
   const isPermission = request.kind === "permission";
   const scopeLabel = isFsWrite
     ? "工作区内文件写入"
-    : isPermission
-      ? "代理工具权限"
-      : "扩展交互请求";
+    : isElicitation
+      ? "代理交互提问"
+      : isPermission
+        ? "代理工具权限"
+        : "扩展交互请求";
   const parsed = summarizeRequestBody(request.message);
   const isSecret = /password|secret|token|key|口令|密码/iu.test(
     `${request.title} ${request.message}`,
@@ -525,6 +531,7 @@ export function StructuredRequestCard({
         >
           {request.kind === "editor" ? (
             <textarea
+              data-slot="textarea"
               rows={4}
               value={value}
               onChange={(event) => setValue(event.target.value)}

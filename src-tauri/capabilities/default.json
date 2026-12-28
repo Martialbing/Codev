@@ -4,7 +4,12 @@
   "description": "Capability for the main window",
   "webviews": [
     "main",
-    "settings"
+    "settings",
+    "agent-settings",
+    "agent-usage",
+    "bot-workspace",
+    "bot-float",
+    "bot-overlay"
   ],
   "permissions": [
     "core:default",
@@ -21,6 +26,9 @@
     "core:window:allow-set-focus",
     "core:window:allow-set-title",
     "core:window:allow-set-size",
+    "core:window:allow-set-position",
+    "core:window:allow-set-resizable",
+    "core:window:allow-set-always-on-top",
     "core:window:allow-center",
     "core:window:allow-set-overlay-icon",
     "core:event:allow-listen",

@@ -10,6 +10,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
 import { HarnessIcon } from "./HarnessIcon";
+import { subagentDisplayName } from "./SessionContextMenu";
 import { isChatWorkspace, type SessionSummary, type Workspace } from "./types";
 
 export function ArchivedSessionsSection({
@@ -36,10 +37,10 @@ export function ArchivedSessionsSection({
   onDelete: (sessionId: string) => void;
 }) {
   return (
-    <section className="mx-1.5 mt-2 border-t border-border pt-2">
+    <section className="mx-1 mt-2.5 border-t border-border/65 pt-2.5">
       <button
         type="button"
-        className="flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+        className="flex min-h-[26px] w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
         aria-expanded={archive}
         onClick={onToggleArchive}
       >
@@ -75,8 +76,15 @@ export function ArchivedSessionsSection({
                           readOnly={session.readOnly}
                         />
                         <span className="min-w-0 flex-1 truncate">
-                          {session.title}
+                          {session.subagent
+                            ? subagentDisplayName(session)
+                            : session.title}
                         </span>
+                        {session.subagent && (
+                          <small className="shrink-0 rounded bg-muted px-1 py-px text-[9px]">
+                            {session.subagent.adopted ? "已收编" : "子代理"}
+                          </small>
+                        )}
                         {ws && (
                           <small>
                             {isChatWorkspace(ws) ? "聊天" : ws.title}

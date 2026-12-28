@@ -1,34 +1,91 @@
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
-import { SettingCard, SettingRow, SettingSectionHeader } from "@/shared/ui-primitives";
+import { useT } from "@/lib/i18n";
+import { SettingCard, SettingRow } from "@/shared/ui-primitives";
+import { useState } from "react";
 import { useAgentStore } from "./store";
 
-export function BrowserSettingsPanel() {
+/** 嵌入式「启用浏览器协作」设置行，使用说明收进轻量弹窗。 */
+export function BrowserSettingsRow() {
+  const t = useT();
   const enabled = useAgentStore((s) => s.browserEnabled);
   const setEnabled = useAgentStore((s) => s.setBrowserEnabled);
+  const [guideOpen, setGuideOpen] = useState(false);
 
   return (
-    <section className="space-y-4">
-      <SettingCard>
-        <SettingRow
-          htmlFor="agent-browser-switch"
-          title="启用浏览器协作"
-          description="在 Windows 桌面端的 Agent 输入框和网页工具栏显示浏览器协作按钮。开启后不会自动授权。"
-          control={
+    <>
+      <SettingRow
+        htmlFor="agent-browser-switch"
+        title={t("Enable browser collaboration")}
+        control={
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              className="text-muted-foreground hover:text-foreground"
+              onClick={() => setGuideOpen(true)}
+            >
+              {t("Guide")}
+            </Button>
             <Switch
               id="agent-browser-switch"
               checked={enabled}
               onCheckedChange={setEnabled}
             />
-          }
-        />
-      </SettingCard>
-      <SettingSectionHeader title="使用方法" />
-      <ol className="list-decimal space-y-2 pl-5 text-xs leading-relaxed text-muted-foreground">
-        <li>点击输入框下方的 🌐，输入任务并发送。也可以先打开网页，点击「交给 Agent」指定页面。</li>
-        <li>点击网页工具栏的「指给 Agent」，再选择页面元素，即可把它添加到消息草稿。</li>
-        <li>需要登录或手动操作时，点击「我来操作」，完成后点击「继续任务」。</li>
-        <li>点击对话框中的「结束」撤销该会话的授权，网页会保留。关闭上方开关不会中断已接入的会话。</li>
-      </ol>
-    </section>
+          </div>
+        }
+      />
+
+      <Dialog open={guideOpen} onOpenChange={setGuideOpen}>
+        <DialogContent draggable className="codev-settings-surface sm:max-w-md">
+          <DialogTitle
+            data-dialog-drag-handle=""
+            className="cursor-grab text-[13px] font-semibold select-none active:cursor-grabbing"
+          >
+            {t("Browser collaboration guide")}
+          </DialogTitle>
+          <DialogDescription className="sr-only">
+            {t("Entry points and usage for built-in browser collaboration")}
+          </DialogDescription>
+          <ol className="list-decimal space-y-2 pl-4 text-[11.5px] leading-relaxed text-muted-foreground">
+            <li>
+              {t(
+                'Click 🌐 in the composer or "Hand to Agent" on the web toolbar to share the current page',
+              )}
+            </li>
+            <li>
+              {t(
+                'Click "Point to Agent" to pick page elements and attach them to your draft',
+              )}
+            </li>
+            <li>
+              {t(
+                'Click "Take over" for login or manual steps, then "Resume" when done',
+              )}
+            </li>
+            <li>
+              {t(
+                'Click "End" to revoke access while keeping the page open; turning this off does not affect active sessions',
+              )}
+            </li>
+          </ol>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}
+
+export function BrowserSettingsPanel() {
+  return (
+    <SettingCard>
+      <BrowserSettingsRow />
+    </SettingCard>
   );
 }

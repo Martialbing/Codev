@@ -1,12 +1,10 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { confirmDialog } from "@/lib/confirmDialog";
+import { useT } from "@/lib/i18n";
 import { HugeiconsIcon } from "@hugeicons/react";
 import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
-import PencilEdit01Icon from "@hugeicons/core-free-icons/PencilEdit01Icon";
 import PlusSignIcon from "@hugeicons/core-free-icons/PlusSignIcon";
 import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
-import ViewIcon from "@hugeicons/core-free-icons/ViewIcon";
-import ViewOffIcon from "@hugeicons/core-free-icons/ViewOffIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -17,8 +15,25 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
-import { SettingNote, SettingSectionHeader } from "@/shared/ui-primitives";
+import {
+  SettingNote,
+  SettingSecretInput,
+  SettingSectionHeader,
+  SettingStatusDot,
+  usePointerReorder,
+} from "@/shared/ui-primitives";
+import { ModelDiscoveryPicker } from "./ModelDiscoveryPicker";
+import { ProviderCardItem } from "./ProviderCardItem";
+import {
+  getProviderOrderStorageKey,
+  hitTestProviderItem,
+  loadProviderOrder,
+  reorderProviderIds,
+  saveProviderOrder,
+  sortByProviderOrder,
+} from "./providerOrder";
 import { useAgentStore } from "./store";
+import { HOST_OPS } from "@/shared/host-rpc";
 
 type Fields = { name: string; baseUrl: string; model: string; models: string[]; hasKey: boolean };
 type Provider = Fields & { id: string };
@@ -47,7 +62,11 @@ function modelNames(model: string, models: string[] = []) {
   return Array.from(new Set([model, ...models].filter(Boolean)));
 }
 
-function getResources(data: Inventory, codex: boolean): Resource[] {
+function getResources(
+  data: Inventory,
+  codex: boolean,
+  t: (text: string) => string,
+): Resource[] {
   const resources: Resource[] = [];
   const native = data.native;
   const hasNativeRoute = native?.status === "read" &&
@@ -57,7 +76,7 @@ function getResources(data: Inventory, codex: boolean): Resource[] {
       id: hasNativeRoute ? OFFICIAL : "",
       kind: "official",
       name: "OpenAI Official",
-      description: "使用 Codex CLI 登录账号",
+      description: t("Use Codex CLI login account"),
       baseUrl: "",
       model: !hasNativeRoute ? native?.model ?? "" : "",
       models: [],
@@ -67,9 +86,12 @@ function getResources(data: Inventory, codex: boolean): Resource[] {
       resources.push({
         id: "",
         kind: "native",
-        name: native.providerName || native.providerId || "Codex 原生资源",
+        name:
+          native.providerName ||
+          native.providerId ||
+          t("Codex native resource"),
         baseUrl: native.baseUrl ?? "",
-        description: "来自 Codex 原生配置",
+        description: t("From native Codex config"),
         model: native.model ?? "",
         models: modelNames(native.model ?? "", native.models),
         hasKey: !!native.hasKey,
@@ -88,9 +110,10 @@ export function HarnessModelsPanel({
   harnessId,
   onDirtyChange,
 }: {
-  harnessId: "acp:codex" | "acp:antigravity";
+  harnessId: string;
   onDirtyChange: (dirty: boolean) => void;
 }) {
+  const t = useT();
   const [data, setData] = useState<Inventory | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [modelInput, setModelInput] = useState("");
@@ -99,11 +122,22 @@ export function HarnessModelsPanel({
   const [loadError, setLoadError] = useState("");
   const [notices, setNotices] = useState<Record<string, Notice>>({});
   const [discovered, setDiscovered] = useState<string[]>([]);
+  const [discoverQuery, setDiscoverQuery] = useState("");
   const [probing, setProbing] = useState(false);
   const [pendingApply, setPendingApply] = useState<string[]>([]);
   const [reload, setReload] = useState(0);
-  const codex = harnessId === "acp:codex";
+  const orderStorageKey = getProviderOrderStorageKey(harnessId);
+  const [providerOrder, setProviderOrder] = useState<string[]>(() =>
+    loadProviderOrder(orderStorageKey),
+  );
+  const listRef = useRef<HTMLUListElement | null>(null);
+  const harness = useAgentStore((s) => s.harnesses.find((h) => h.id === harnessId));
+  const codex = harness?.capabilities.providerConfigMode === "codex";
   const command = useAgentStore.getState().command;
+
+  useEffect(() => {
+    setProviderOrder(loadProviderOrder(orderStorageKey));
+  }, [orderStorageKey]);
   const dirty = !!draft && (
     draft.resource.id === NEW || !!draft.apiKey || !!modelInput.trim() ||
     draft.fields.name !== draft.resource.name ||
@@ -119,7 +153,7 @@ export function HarnessModelsPanel({
 
   useEffect(() => {
     let current = true;
-    command<Inventory>("harness.providers.list", { harnessId })
+    command<Inventory>(HOST_OPS.harnessProvidersList, { harnessId })
       .then((result) => { if (current) setData(result); })
       .catch((error) => { if (current) setLoadError(String(error)); });
     return () => { current = false; };
@@ -128,23 +162,26 @@ export function HarnessModelsPanel({
   const notice = (id: string, text: string, error = false) =>
     setNotices((previous) => ({ ...previous, [id]: { text, error } }));
 
+  const PROVIDER_OPS = {
+    save: HOST_OPS.harnessProvidersSave,
+    "native.save": HOST_OPS.harnessProvidersNativeSave,
+    import: HOST_OPS.harnessProvidersImport,
+    duplicate: HOST_OPS.harnessProvidersDuplicate,
+    discover: HOST_OPS.harnessProvidersDiscover,
+    remove: HOST_OPS.harnessProvidersRemove,
+    activate: HOST_OPS.harnessProvidersActivate,
+    reconnect: HOST_OPS.harnessProvidersReconnect,
+  } as const;
+
   const run = async <T,>(
     id: string,
-    op:
-      | "save"
-      | "native.save"
-      | "import"
-      | "duplicate"
-      | "discover"
-      | "remove"
-      | "activate"
-      | "reconnect",
+    op: keyof typeof PROVIDER_OPS,
     payload: Record<string, unknown> = {},
   ) => {
     setBusy(true);
     notice(id, "");
     try {
-      return await command<T>(`harness.providers.${op}`, { harnessId, ...payload });
+      return await command<T>(PROVIDER_OPS[op], { harnessId, ...payload });
     } catch (error) {
       notice(id, error instanceof Error ? error.message : String(error), true);
       return null;
@@ -156,17 +193,18 @@ export function HarnessModelsPanel({
   const openEditor = async (resource: Resource | null) => {
     if (
       dirty &&
-      !(await confirmDialog("编辑内容还未保存，确定放弃？", {
-        title: "未保存的更改",
+      !(await confirmDialog(t("Unsaved edits will be discarded. Continue?"), {
+        title: t("Unsaved changes title"),
         kind: "warning",
-        okLabel: "放弃",
-        cancelLabel: "取消",
+        okLabel: t("Discard"),
+        cancelLabel: t("Cancel"),
       }))
     )
       return;
     setModelInput("");
     setShowKey(false);
     setDiscovered([]);
+    setDiscoverQuery("");
     if (!resource) { setDraft(null); return; }
     notice(resource.id, "");
     setDraft({ resource, fields: { ...resource }, apiKey: "" });
@@ -194,7 +232,10 @@ export function HarnessModelsPanel({
     const { resource, fields, apiKey } = draft;
     const extra = modelInput.trim();
     const model = fields.model || extra;
-    if (!model) { notice(resource.id, "请添加至少一个模型", true); return; }
+    if (!model) {
+      notice(resource.id, t("Please add at least one model"), true);
+      return;
+    }
     const payload = { ...fields, apiKey, model, models: modelNames(model, [...fields.models, extra]) };
     const result = await run<Inventory>(resource.id, resource.kind === "native" ? "native.save" : "save",
       resource.kind === "native" ? { ...payload, providerId: data.native?.providerId, revision: data.native?.revision } :
@@ -208,7 +249,7 @@ export function HarnessModelsPanel({
     if (resource.id !== NEW && (codex ? result.active === id : true)) {
       setPendingApply((previous) => Array.from(new Set([...previous, id])));
     }
-    notice(id, "已保存");
+    notice(id, t("Saved"));
   };
 
   const activateResource = async (resource: Resource) => {
@@ -226,14 +267,22 @@ export function HarnessModelsPanel({
     const result = await run<{ count: number }>(resource.id, "reconnect", { id: resource.id });
     if (!result) return;
     setPendingApply((previous) => previous.filter((id) => id !== resource.id));
-    notice(resource.id, result.count ? `已重新连接 ${result.count} 个线程` : "配置将用于下次连接");
+    notice(
+      resource.id,
+      result.count
+        ? t("Reconnected {count} threads").replace(
+            "{count}",
+            String(result.count),
+          )
+        : t("Changes will apply on next connection"),
+    );
   };
 
   const probe = async (resource: Resource) => {
     const editor = draft?.resource.id === resource.id ? draft : null;
     const apiKey = editor?.apiKey.trim();
     if (editor && !apiKey && (resource.id === NEW || editor.fields.baseUrl.trim() !== resource.baseUrl.trim())) {
-      notice(resource.id, "请填写当前地址的 API Key", true);
+      notice(resource.id, t("Enter API Key for this URL"), true);
       return;
     }
     const payload = editor && apiKey
@@ -244,22 +293,34 @@ export function HarnessModelsPanel({
     setProbing(false);
     if (!result || (!editor && !(await openEditor(resource)))) return;
     setDiscovered(modelNames("", result.models));
-    notice(resource.id, `共获取 ${result.models.length} 个模型`);
+    notice(
+      resource.id,
+      t("Fetched {count} models").replace(
+        "{count}",
+        String(result.models.length),
+      ),
+    );
   };
 
   const duplicate = async (resource: Resource) => {
     const result = await run<Inventory>(resource.id, "duplicate", { id: resource.id });
-    if (result) { setData(result); notice(resource.id, "已创建副本"); }
+    if (result) {
+      setData(result);
+      notice(resource.id, t("Copy created"));
+    }
   };
 
   const remove = async (resource: Resource) => {
     if (
-      !(await confirmDialog(`删除资源“${resource.name}”？`, {
-        title: "删除资源",
-        kind: "warning",
-        okLabel: "删除",
-        cancelLabel: "取消",
-      }))
+      !(await confirmDialog(
+        t('Delete resource "{name}"?').replace("{name}", resource.name),
+        {
+          title: t("Delete resource"),
+          kind: "warning",
+          okLabel: t("Delete"),
+          cancelLabel: t("Cancel"),
+        },
+      ))
     )
       return;
     const result = await run<Inventory>(resource.id, "remove", { id: resource.id });
@@ -270,7 +331,10 @@ export function HarnessModelsPanel({
 
   const importLegacy = async () => {
     const result = await run<Inventory>("@catalog", "import");
-    if (result) { setData(result); notice("@catalog", "已导入历史资源"); }
+    if (result) {
+      setData(result);
+      notice("@catalog", t("Legacy resources imported"));
+    }
   };
 
   const renderNotice = (id: string) => {
@@ -303,82 +367,77 @@ export function HarnessModelsPanel({
     return (
       <form
         className={cn(
-          "border-t border-border/60 bg-muted/25 p-4",
-          resource.id === NEW && "rounded-xl border border-border/80 bg-card",
+          "border-t border-border/35 bg-background/20 px-4 py-3.5",
+          resource.id === NEW && "rounded-xl border border-border/60 bg-card/45",
         )}
         onSubmit={(event) => { event.preventDefault(); void save(); }}
       >
-        <div className="mb-3 flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-foreground">
-            {resource.id === NEW ? "新增供应商资源" : `编辑 · ${resource.name || "资源配置"}`}
-          </span>
-          {resource.kind === "native" && (
-            <span className="rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[10px] text-muted-foreground">
-              写入 Codex 原生 config.toml
+        {resource.id === NEW && (
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <span className="text-[12px] font-medium text-foreground/90">
+              {t("New provider")}
             </span>
-          )}
-        </div>
-        <fieldset disabled={busy} className="space-y-4">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="flex flex-col gap-1.5 text-[11px] font-medium text-muted-foreground">
-              <label htmlFor="agent-resource-name">资源别名</label>
+          </div>
+        )}
+        <fieldset disabled={busy} className="space-y-3.5">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <label className="space-y-1">
+              <span className="block text-[11px] text-muted-foreground">
+                {t("Name")}
+              </span>
               <Input
                 id="agent-resource-name"
                 required
-                placeholder="例如：中转站 / 公司网关"
+                placeholder={t("e.g. relay / company gateway")}
+                className="px-2.5 text-[11px]"
                 value={fields.name}
                 onChange={(e) => setFields({ name: e.target.value })}
               />
+            </label>
+            <div className="space-y-1">
+              <span className="block text-[11px] text-muted-foreground">
+                API Key
+              </span>
+              <SettingSecretInput
+                id="agent-resource-key"
+                toggleLabel="API Key"
+                required={needsKey}
+                placeholder={
+                  fields.hasKey && !needsKey
+                    ? t("Stored; leave blank to keep existing key")
+                    : t("Enter API Key")
+                }
+                value={draft.apiKey}
+                show={showKey}
+                onToggleShow={() => setShowKey((prev) => !prev)}
+                className="pl-2.5"
+                onChange={(value) => updateConnection(fields.baseUrl, value)}
+              />
             </div>
-            <div className="flex flex-col gap-1.5 text-[11px] font-medium text-muted-foreground">
-              <label htmlFor="agent-resource-key">API Key</label>
-              <div className="flex items-center gap-1.5">
-                <Input
-                  id="agent-resource-key"
-                  type={showKey ? "text" : "password"}
-                  autoComplete="off"
-                  required={needsKey}
-                  placeholder={fields.hasKey && !needsKey ? "已安全存储，留空保留原密钥" : "输入 API Key"}
-                  value={draft.apiKey}
-                  onChange={(e) => updateConnection(fields.baseUrl, e.target.value)}
-                />
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="ghost"
-                  className="shrink-0"
-                  aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
-                  title={showKey ? "隐藏 API Key" : "显示 API Key"}
-                  onClick={() => setShowKey((prev) => !prev)}
-                >
-                  <HugeiconsIcon icon={showKey ? ViewOffIcon : ViewIcon} size={14} />
-                </Button>
-              </div>
-            </div>
-            <div className="flex flex-col gap-1.5 text-[11px] font-medium text-muted-foreground sm:col-span-2">
-              <label htmlFor="agent-resource-baseurl">Base URL</label>
+            <label className="space-y-1 sm:col-span-2">
+              <span className="block text-[11px] text-muted-foreground">
+                Base URL
+              </span>
               <Input
                 id="agent-resource-baseurl"
                 required
                 type="url"
+                className="px-2.5 font-mono text-[11px]"
                 value={fields.baseUrl}
                 placeholder={codex ? "https://example.com/v1" : "https://example.com"}
                 onChange={(e) => updateConnection(e.target.value, draft.apiKey)}
               />
-            </div>
+            </label>
           </div>
 
-          <div className="space-y-2.5 rounded-lg border border-border/75 bg-background/75 p-3">
+          <div className="space-y-2.5 border-t border-border/35 pt-3.5">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-medium text-foreground">模型清单</span>
-                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-muted px-1.5 text-[10px] text-muted-foreground">
-                  {fields.models.length}
-                </span>
-              </div>
+              <span className="text-[11px] font-medium text-muted-foreground">
+                {t("Model list")}
+              </span>
               <Button type="button" size="xs" variant="outline" disabled={!canProbe || busy}
                 onClick={() => void probe(resource)}>
-                {probing ? "获取中…" : "获取模型列表"}
+                {probing ? t("Fetching…") : t("Fetch model list")}
               </Button>
             </div>
 
@@ -404,14 +463,20 @@ export function HarnessModelsPanel({
                           onClick={() => setFields({ model })}
                         >
                           {isDefault && <HugeiconsIcon icon={Tick02Icon} size={12} />}
-                          {isDefault ? "默认" : "设为默认"}
+                          {isDefault ? t("Default") : t("Set as default")}
                         </Button>
                         <Button
                           type="button"
                           size="icon-xs"
                           variant="ghost"
-                          aria-label={`移除模型 ${model}`}
-                          title={`移除模型 ${model}`}
+                          aria-label={t("Remove model {model}").replace(
+                            "{model}",
+                            model,
+                          )}
+                          title={t("Remove model {model}").replace(
+                            "{model}",
+                            model,
+                          )}
                           onClick={() => {
                             const models = fields.models.filter((value) => value !== model);
                             setFields({ models, model: isDefault ? models[0] ?? "" : fields.model });
@@ -426,15 +491,27 @@ export function HarnessModelsPanel({
               </div>
             ) : (
               <p className="py-1 text-[11px] text-muted-foreground">
-                {codex ? "获取模型列表后点击添加，或直接输入模型 ID。" : "上游目录可能不完整，可直接输入模型 ID，无需获取列表。"}
+                {codex
+                  ? t(
+                      "Fetch models and click to add, or enter a model ID directly",
+                    )
+                  : t(
+                      "Upstream catalog may be incomplete; you can enter a model ID directly",
+                    )}
               </p>
             )}
 
             <div className="flex items-center gap-2">
               <Input
-                aria-label="添加模型"
+                aria-label={t("Add model")}
                 value={modelInput}
-                placeholder={codex ? "输入模型 ID（回车快速添加）" : "输入模型 ID 或显示名（如 gemini-4-hydrogen）"}
+                placeholder={
+                  codex
+                    ? t("Enter model ID (press Enter to add)")
+                    : t(
+                        "Enter model ID or display name (e.g. gemini-4-hydrogen)",
+                      )
+                }
                 onChange={(e) => setModelInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.nativeEvent.isComposing) {
@@ -451,38 +528,30 @@ export function HarnessModelsPanel({
                 onClick={() => addModel(modelInput)}
               >
                 <HugeiconsIcon icon={PlusSignIcon} size={13} />
-                添加模型
+                {t("Add model")}
               </Button>
             </div>
 
             {!!suggestions.length && (
-              <div className="space-y-1.5 border-t border-border/50 pt-2.5">
-                <span className="block text-[10px] text-muted-foreground">
-                  从目录发现 {suggestions.length} 个模型（点击加入清单）：
-                </span>
-                <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto reader-scrollbar">
-                  {suggestions.map((name) => (
-                    <button
-                      type="button"
-                      key={name}
-                      onClick={() => addModel(name)}
-                      className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 font-mono text-[10px] text-foreground transition-colors hover:border-primary/50 hover:bg-accent"
-                    >
-                      <span>+</span>
-                      <span>{name}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <ModelDiscoveryPicker
+                query={discoverQuery}
+                onQueryChange={setDiscoverQuery}
+                models={suggestions}
+                onAdd={addModel}
+                onClose={() => {
+                  setDiscovered([]);
+                  setDiscoverQuery("");
+                }}
+              />
             )}
           </div>
 
           <div className="flex items-center justify-end gap-2 border-t border-border/50 pt-3">
             <Button type="button" size="sm" variant="ghost" onClick={() => void openEditor(null)}>
-              取消
+              {t("Cancel")}
             </Button>
             <Button type="submit" size="sm" disabled={!dirty}>
-              保存资源
+              {t("Save resource")}
             </Button>
           </div>
         </fieldset>
@@ -490,28 +559,68 @@ export function HarnessModelsPanel({
     );
   };
 
-  const resources = data ? getResources(data, codex) : [];
+  const rawResources = useMemo(
+    () => (data ? getResources(data, codex, t) : []),
+    [data, codex, t],
+  );
+  const resourceOrderKey = useCallback(
+    (resource: Resource) =>
+      resource.kind === "official"
+        ? "@official"
+        : resource.kind === "native"
+          ? "@native"
+          : resource.id,
+    [],
+  );
+  const resources = useMemo(
+    () => sortByProviderOrder(rawResources, resourceOrderKey, providerOrder),
+    [rawResources, resourceOrderKey, providerOrder],
+  );
+  const orderedResourceIds = useMemo(
+    () => resources.map(resourceOrderKey),
+    [resources, resourceOrderKey],
+  );
+  const hitTestResource = useCallback(
+    (_clientX: number, clientY: number, draggingId: string) =>
+      hitTestProviderItem(listRef.current, clientY, draggingId),
+    [],
+  );
+  const handleReorderResource = useCallback(
+    (fromId: string, toId: string) => {
+      const next = reorderProviderIds(orderedResourceIds, fromId, toId);
+      setProviderOrder(next);
+      saveProviderOrder(orderStorageKey, next);
+    },
+    [orderedResourceIds, orderStorageKey],
+  );
+  const { draggingId, overId, getItemProps } = usePointerReorder<string>({
+    hitTest: hitTestResource,
+    onReorder: handleReorderResource,
+  });
   const active = data?.active === OFFICIAL && !resources.some((r) => r.id === OFFICIAL) ? "" : data?.active;
   return (
     <section className="space-y-4">
       <SettingSectionHeader
-        title="供应商资源"
-        count={data ? resources.length : undefined}
-        description={
+        title={t("Providers & models")}
+        info={
           codex
-            ? "在此切换 Codex 激活的 API 供应商；未保存修改需点击“保存资源”后应用到线程。"
-            : "Antigravity 仅支持通过第三方中转资源接入，不接入个人 Google 账号或桌面端数据，独立保存在 ~/.gemini/antigravity-cli。"
+            ? t(
+                "Switch the active Codex provider; changes apply to threads after saving",
+              )
+            : t(
+                "Third-party relays only, stored in ~/.gemini/antigravity-cli",
+              )
         }
         actions={
           <>
             {data?.canImport && (
-              <Button size="sm" variant="ghost" disabled={busy} onClick={() => void importLegacy()}>
-                导入旧版资源
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void importLegacy()}>
+                {t("Import legacy")}
               </Button>
             )}
             <Button size="sm" variant="outline" disabled={busy || !data} onClick={addResource}>
               <HugeiconsIcon icon={PlusSignIcon} size={13} />
-              添加资源
+              {t("Add provider")}
             </Button>
           </>
         }
@@ -529,10 +638,10 @@ export function HarnessModelsPanel({
       {!data && (
         <SettingNote tone={loadError ? "destructive" : "default"} role={loadError ? "alert" : "status"}>
           <div className="flex items-center justify-between gap-3">
-            <span>{loadError || "正在读取供应商资源…"}</span>
+            <span>{loadError || t("Loading provider resources…")}</span>
             {loadError && (
               <Button size="xs" variant="outline" onClick={() => { setLoadError(""); setReload((value) => value + 1); }}>
-                重试
+                {t("Retry")}
               </Button>
             )}
           </div>
@@ -541,7 +650,9 @@ export function HarnessModelsPanel({
 
       {data && codex && (data.native?.status === "invalid" || data.native?.status === "unavailable") && (
         <SettingNote tone="warning" role="alert">
-          {data.native.status === "invalid" ? "Codex 原生配置格式无效，请检查 ~/.codex/config.toml" : "无法读取 Codex 原生配置"}
+          {data.native.status === "invalid"
+            ? t("Invalid native Codex config; please check ~/.codex/config.toml")
+            : t("Unable to read native Codex config")}
         </SettingNote>
       )}
 
@@ -559,172 +670,129 @@ export function HarnessModelsPanel({
       {data && !codex && resources.length === 0 && draft?.resource.id !== NEW && (
         <SettingNote role="status">
           <div className="flex items-center justify-between gap-3">
-            <span>已禁用个人 Google 账号登录，请添加至少一个第三方中转资源后再使用 Antigravity。</span>
+            <span>
+              {t(
+                "Personal Google sign-in is disabled. Add at least one third-party relay to use Antigravity.",
+              )}
+            </span>
             <Button size="xs" variant="outline" disabled={busy} onClick={addResource}>
               <HugeiconsIcon icon={PlusSignIcon} size={12} />
-              添加资源
+              {t("Add resource")}
             </Button>
           </div>
         </SettingNote>
       )}
 
-      <ul className="space-y-2.5">
-        {resources.map((resource) => {
+      <ul ref={listRef} className="space-y-2">
+        {resources.map((resource, resourceIndex) => {
+          const orderId = resourceOrderKey(resource);
+          const isDragging = draggingId === orderId;
+          const isDropTarget = !!draggingId && overId === orderId;
+          const dragFromIndex = draggingId
+            ? orderedResourceIds.indexOf(draggingId)
+            : -1;
+          const dropAfter = isDropTarget && dragFromIndex < resourceIndex;
+          const dropBefore = isDropTarget && dragFromIndex > resourceIndex;
           const current = active === resource.id;
           const editing = draft?.resource.id === resource.id;
           const applicable = pendingApply.includes(resource.id) && (!codex || current);
-          const subtitle = resource.baseUrl || resource.description;
-          const previewModels = resource.models.slice(0, 5);
-          const extraModels = resource.models.length - previewModels.length;
+          const editable = resource.kind !== "official";
 
           return (
-            <li
-              key={resource.id || resource.kind}
-              className={cn(
-                "overflow-hidden rounded-xl border transition-colors",
-                current
-                  ? "border-primary/45 bg-primary/[0.04]"
-                  : "border-border/75 bg-card/70 hover:border-border",
-              )}
-            >
-              <div className="flex items-start justify-between gap-4 px-4 py-3.5">
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        "size-2 shrink-0 rounded-full",
-                        current ? "bg-emerald-500" : "bg-muted-foreground/35",
-                      )}
-                    />
-                    <strong className="truncate text-[13px] font-semibold text-foreground">
-                      {resource.name}
-                    </strong>
-                    {current && (
-                      <span className="inline-flex h-5 items-center rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                        {codex ? "使用中" : "新线程默认"}
-                      </span>
-                    )}
-                    {resource.kind === "official" && (
-                      <span className="inline-flex h-5 items-center rounded-full border border-border/70 bg-muted/50 px-2 text-[10px] text-muted-foreground">
-                        官方登录
-                      </span>
-                    )}
-                    {resource.kind === "native" && (
-                      <span className="inline-flex h-5 items-center rounded-full border border-border/70 bg-muted/50 px-2 text-[10px] text-muted-foreground">
-                        原生配置
-                      </span>
-                    )}
-                  </div>
-
-                  {(subtitle || resource.model) && (
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pl-4 text-[11px] text-muted-foreground">
-                      {subtitle && (
-                        <span className={cn("truncate max-w-full", resource.baseUrl && "font-mono")}>
-                          {subtitle}
-                        </span>
-                      )}
-                      {subtitle && resource.model && <span aria-hidden="true">·</span>}
-                      {resource.model && (
-                        <span className="inline-flex items-center gap-1">
-                          <span>默认模型</span>
-                          <code className="rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground">
-                            {resource.model}
-                          </code>
-                        </span>
-                      )}
-                    </div>
-                  )}
-
-                  {!editing && previewModels.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 pl-4 pt-0.5">
-                      {previewModels.map((model) => (
-                        <span
-                          key={model}
-                          className={cn(
-                            "inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[10px]",
-                            model === resource.model
-                              ? "border-primary/40 bg-primary/10 text-foreground"
-                              : "border-border/60 bg-muted/40 text-muted-foreground",
-                          )}
-                        >
-                          {model}
-                        </span>
-                      ))}
-                      {extraModels > 0 && (
-                        <span className="text-[10px] text-muted-foreground">
-                          +{extraModels}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex shrink-0 items-center gap-1.5">
+            <ProviderCardItem
+              key={orderId}
+              orderId={orderId}
+              name={resource.name}
+              baseUrl={resource.baseUrl}
+              modelCount={resource.models.length}
+              expanded={editing}
+              expandable={editable}
+              disabled={busy}
+              isDragging={isDragging}
+              dropBefore={dropBefore}
+              dropAfter={dropAfter}
+              dragHandleProps={getItemProps(orderId)}
+              onToggleExpand={() => void openEditor(editing ? null : resource)}
+              leadingDot={
+                current ? (
+                  <SettingStatusDot
+                    tone="active"
+                    title={codex ? t("In use") : t("New thread default")}
+                    ariaLabel={codex ? t("In use") : t("New thread default")}
+                  />
+                ) : undefined
+              }
+              titleMeta={
+                resource.kind === "official" ? (
+                  <span className="shrink-0 text-[11px] text-muted-foreground/60">
+                    {t("Official login")}
+                  </span>
+                ) : resource.kind === "native" ? (
+                  <span className="shrink-0 text-[11px] text-muted-foreground/60">
+                    {t("Native config")}
+                  </span>
+                ) : undefined
+              }
+              actions={
+                <>
                   {!current && (
-                    <Button size="sm" variant="outline" disabled={busy} onClick={() => void activateResource(resource)}>
-                      使用
+                    <Button size="xs" variant="outline" disabled={busy} onClick={() => void activateResource(resource)}>
+                      {t("Use")}
                     </Button>
                   )}
                   {applicable && (
-                    <Button size="sm" variant="secondary" disabled={busy || editing} onClick={() => void apply(resource)}>
-                      应用到空闲线程
+                    <Button size="xs" variant="secondary" disabled={busy || editing} onClick={() => void apply(resource)}>
+                      {t("Apply")}
                     </Button>
                   )}
-                  {resource.kind !== "official" && (
-                    <>
-                      <Button
-                        size="icon-sm"
-                        variant={editing ? "secondary" : "ghost"}
-                        disabled={busy}
-                        aria-label={`编辑 ${resource.name}`}
-                        aria-expanded={editing}
-                        title="编辑资源"
-                        onClick={() => void openEditor(editing ? null : resource)}
-                      >
-                        <HugeiconsIcon icon={PencilEdit01Icon} size={14} />
-                      </Button>
-                      <DropdownMenu modal={false}>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            disabled={busy}
-                            aria-label={`${resource.name}的更多操作`}
-                            title="更多操作"
-                          >
-                            ···
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" className="min-w-36 rounded-lg">
-                          <DropdownMenuItem className="text-xs" onSelect={() => void probe(resource)}>
-                            获取模型列表
-                          </DropdownMenuItem>
-                          <DropdownMenuItem className="text-xs" onSelect={() => void duplicate(resource)}>
-                            复制资源
-                          </DropdownMenuItem>
-                          {resource.kind === "managed" && (
-                            <>
-                              <DropdownMenuSeparator />
-                              <DropdownMenuItem
-                                className="text-xs"
-                                variant="destructive"
-                                disabled={current}
-                                onSelect={() => void remove(resource)}
-                              >
-                                {current ? "使用中不可删除" : "删除资源"}
-                              </DropdownMenuItem>
-                            </>
+                  {editable && (
+                    <DropdownMenu modal={false}>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          disabled={busy}
+                          aria-label={t("More actions for {name}").replace(
+                            "{name}",
+                            resource.name,
                           )}
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </>
+                          title={t("More actions")}
+                          className="shrink-0 text-muted-foreground/70 hover:text-foreground"
+                        >
+                          ···
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" className="min-w-36 rounded-lg">
+                        <DropdownMenuItem className="text-xs" onSelect={() => void probe(resource)}>
+                          {t("Fetch model list")}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem className="text-xs" onSelect={() => void duplicate(resource)}>
+                          {t("Duplicate provider")}
+                        </DropdownMenuItem>
+                        {resource.kind === "managed" && (
+                          <>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem
+                              className="text-xs"
+                              variant="destructive"
+                              disabled={current}
+                              onSelect={() => void remove(resource)}
+                            >
+                              {current
+                                ? t("Cannot delete active provider")
+                                : t("Delete provider")}
+                            </DropdownMenuItem>
+                          </>
+                        )}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
                   )}
-                </div>
-              </div>
+                </>
+              }
+            >
               {renderNotice(resource.id)}
               {editing && renderEditor()}
-            </li>
+            </ProviderCardItem>
           );
         })}
       </ul>

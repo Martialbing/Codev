@@ -18,7 +18,7 @@ impl Host {
     ) -> Result<(), String> {
         let harness = self.view(id)?.binding.harness_id;
         let policy = self.host_tools_policy(&harness);
-        let is_antigravity = harness == "acp:antigravity";
+        let is_antigravity = super::super::driver::driver_for(&harness).is_antigravity();
         let client_info = if is_antigravity {
             antigravity_client_info(detect_agy_cli_version().await)
         } else {
@@ -36,6 +36,7 @@ impl Host {
                             "readTextFile": !is_antigravity && policy.read != "deny",
                             "writeTextFile": !is_antigravity && policy.write != "deny"
                         },
+                        "elicitation": { "form": true },
                         "terminal": false
                     }
                 }),
@@ -51,18 +52,34 @@ impl Host {
         if initialize.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
             return Err("代理返回了不兼容的协议版本".into());
         }
-        if is_antigravity {
-            let supports_steer = initialize
+        let advertises_steering_rpc = initialize
+            .pointer("/_meta/steering/supported")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                initialize
+                    .pointer("/agentCapabilities/_meta/steering/supported")
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false);
+        let is_codex = super::super::driver::driver_for(&harness).is_codex();
+        let supports_steer = if advertises_steering_rpc {
+            true
+        } else if is_antigravity {
+            initialize
                 .pointer("/agentInfo/version")
                 .and_then(Value::as_str)
                 .and_then(parse_semver3)
-                .is_some_and(|v| v >= (1, 5, 0));
-            if let Some(acp) = runtime.acp_state() {
-                acp.supports_prompt_steer
-                    .store(supports_steer, std::sync::atomic::Ordering::Release);
-            }
+                .is_some_and(|v| v >= (1, 5, 0))
+        } else {
+            is_codex
+        };
+        if let Some(acp) = runtime.acp_state() {
+            acp.supports_steering_rpc
+                .store(advertises_steering_rpc, std::sync::atomic::Ordering::Release);
+            acp.supports_prompt_steer
+                .store(supports_steer, std::sync::atomic::Ordering::Release);
         }
-        if harness == "acp:codex" {
+        if super::super::driver::driver_for(&harness).is_codex() {
             if let Some(provider) = providers::selected(self, &harness)? {
                 providers::apply_codex(runtime, Some(&provider)).await?;
             }
@@ -83,18 +100,27 @@ impl Host {
             .is_some_and(|v| !v.is_null());
         let resume = supports_load || supports_resume_cap;
         let view = self.view(id)?;
-        let imported_codex = harness == "acp:codex" && view.binding.imported;
+        let imported_codex = super::super::driver::driver_for(&harness).is_codex() && view.binding.imported;
         let cwd = lock(&self.state)
             .workspaces
             .get(&view.binding.workspace_id)
             .map(|w| w.cwd.clone())
             .ok_or("工作目录不存在")?;
+        let agy_ver = initialize
+            .pointer("/agentInfo/version")
+            .and_then(Value::as_str)
+            .and_then(super::antigravity::parse_semver3);
+        let agy_partial_fork_ok = !super::super::driver::driver_for(&harness).is_antigravity()
+            || agy_ver.is_none_or(|ver| ver >= (1, 5, 28));
         self.update(id, Some(&runtime.instance), |v| {
             let base = super::super::driver::driver_for(&harness).baseline_capabilities();
             v.capabilities = Capabilities {
                 supports_resume: resume,
                 supports_fork: base.supports_fork && supports_fork_cap,
-                supports_partial_fork: base.supports_partial_fork && supports_fork_cap,
+                supports_partial_fork: base.supports_partial_fork
+                    && supports_fork_cap
+                    && agy_partial_fork_ok,
+                supports_live_fork: base.supports_live_fork && supports_fork_cap,
                 supports_thinking: base.supports_thinking,
                 supports_images: capabilities
                     .pointer("/promptCapabilities/image")
@@ -104,10 +130,18 @@ impl Host {
                 supports_queue: true,
                 supports_model_selection: false,
                 supports_skills: false,
+                supports_live_steer: supports_steer,
                 ..base
             };
         });
         let native = lock(&runtime.native_id).clone();
+        let data_dir = self.directory.clone();
+        let cwd_for_mcp = cwd.clone();
+        let mcp_servers = tokio::task::spawn_blocking(move || {
+            super::mcp::discover_acp_mcp_servers(&data_dir, &cwd_for_mcp)
+        })
+        .await
+        .unwrap_or_default();
         let was_fresh = native.is_none();
         let mut recovered = false;
         let response = if let Some(native) = native {
@@ -119,7 +153,7 @@ impl Host {
                     .bridge
                     .request(
                         "session/resume",
-                        json!({"sessionId":native,"cwd":cwd,"mcpServers":[]}),
+                        json!({"sessionId":native,"cwd":cwd,"mcpServers":mcp_servers}),
                         TIMEOUT,
                     )
                     .await;
@@ -152,7 +186,7 @@ impl Host {
                     .bridge
                     .request(
                         "session/load",
-                        json!({"sessionId":native,"cwd":cwd,"mcpServers":[]}),
+                        json!({"sessionId":native,"cwd":cwd,"mcpServers":mcp_servers}),
                         TIMEOUT,
                     )
                     .await;
@@ -172,13 +206,27 @@ impl Host {
                             && recoverable_missing_session(&error) =>
                     {
                         recovered = true;
+                        let prior_window = view
+                            .context
+                            .get("window")
+                            .or_else(|| view.context.get("size"))
+                            .and_then(Value::as_u64);
+                        if let Some(replay_prefix) = super::protocol::build_bounded_acp_replay(
+                            &view.messages,
+                            prior_window,
+                            is_antigravity,
+                        ) {
+                            if let Some(acp) = runtime.acp_state() {
+                                *lock(&acp.pending_replay_prefix) = Some(replay_prefix);
+                            }
+                        }
                         *lock(&runtime.native_id) = None;
                         self.update(id, Some(&runtime.instance), |v| {
                             v.messages.clear();
                         });
                         runtime
                             .bridge
-                            .request("session/new", json!({"cwd":cwd,"mcpServers":[]}), TIMEOUT)
+                            .request("session/new", json!({"cwd":cwd,"mcpServers":mcp_servers}), TIMEOUT)
                             .await
                             .map_err(|error| {
                                 with_auth_hint(
@@ -205,7 +253,7 @@ impl Host {
         } else {
             runtime
                 .bridge
-                .request("session/new", json!({"cwd":cwd,"mcpServers":[]}), TIMEOUT)
+                .request("session/new", json!({"cwd":cwd,"mcpServers":mcp_servers}), TIMEOUT)
                 .await
                 .map_err(|err| {
                     with_auth_hint(
@@ -396,7 +444,7 @@ impl Host {
                     available_models.as_deref(),
                 )
                 .ok_or_else(|| {
-                    if harness == "acp:antigravity" {
+                    if super::super::driver::driver_for(&harness).is_antigravity() {
                         format!(
                             "当前 Antigravity 供应商配置的默认模型“{}”不被 agy CLI 支持，请检查或改用受支持的 Gemini 模型（如 gemini-4-hydrogen）",
                             default_model
@@ -442,9 +490,9 @@ impl Host {
                     .await
                     .map_err(|error| format!("无法恢复会话思考等级 {tier}：{error}"))?;
             } else if thought_config_id.is_empty()
-                && matches!(harness.as_str(), "acp:codex" | "acp:antigravity")
+                && super::super::driver::driver_for(&harness).uses_managed_provider_catalog()
                 && view_after_model.thinking_levels.iter().any(|t| t == tier)
-                && (harness == "acp:antigravity" || view_after_model.thinking_level != tier)
+                && (super::super::driver::driver_for(&harness).is_antigravity() || view_after_model.thinking_level != tier)
             {
                 let _ = self.apply_thinking_fallback(id, runtime, tier).await;
             }

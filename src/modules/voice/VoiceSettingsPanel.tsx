@@ -1,84 +1,96 @@
-import { useEffect, useState } from "react";
+import { useEffect, useImperativeHandle, useState, type RefObject } from "react";
 import { confirmDialog } from "@/lib/confirmDialog";
+import { useT } from "@/lib/i18n";
 import { HugeiconsIcon } from "@hugeicons/react";
 import FloppyDiskIcon from "@hugeicons/core-free-icons/FloppyDiskIcon";
-import Key01Icon from "@hugeicons/core-free-icons/Key01Icon";
 import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
-import ViewIcon from "@hugeicons/core-free-icons/ViewIcon";
-import ViewOffIcon from "@hugeicons/core-free-icons/ViewOffIcon";
-import VolumeHighIcon from "@hugeicons/core-free-icons/VolumeHighIcon";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
-  SettingCard,
+  SettingDisclosure,
+  SettingNote,
   SettingRow,
+  SettingSecretInput,
   SettingSectionHeader,
+  SettingSelect,
+  SettingStatusText,
 } from "@/shared/ui-primitives";
-import { listVoiceConfig, readVoiceSecret, saveVoiceConfig } from "./native";
-import { notifyVoiceScopeConfigChanged } from "./output";
+import {
+  listVoiceConfig,
+  readVoiceGeminiSecret,
+  readVoiceSecret,
+  saveVoiceConfig,
+} from "./native";
+import { notifyVoiceConfigChanged } from "./output";
 import {
   VOICE_OPTIONS,
+  isProviderAsrEnabled,
+  normalizeVoiceDraft,
+  resolveAsrProvider,
+  toggleProviderAsr,
   type AsrConfig,
   type TtsConfig,
   type VoiceConfigInput,
-  type VoiceScopeView,
+  type VoiceConfigView,
 } from "./types";
 
-function cloneInput(value: VoiceScopeView): VoiceConfigInput {
-  return {
-    enabled: value.enabled,
-    asr: { ...value.asr },
-    tts: { ...value.tts },
-  };
-}
-
-const SCOPE = "pi" as const;
+export type VoiceSettingsHandle = {
+  refresh: () => void;
+  save: () => void;
+};
 
 export function VoiceSettingsPanel({
   embedded = false,
+  hideHeader = false,
+  actionRef,
   onDirtyChange,
+  onBusyChange,
 }: {
   embedded?: boolean;
+  hideHeader?: boolean;
+  actionRef?: RefObject<VoiceSettingsHandle | null>;
   onDirtyChange?: (dirty: boolean) => void;
+  onBusyChange?: (busy: boolean) => void;
 }) {
-  const [value, setValue] = useState<VoiceScopeView | null>(null);
+  const t = useT();
+  const [value, setValue] = useState<VoiceConfigView | null>(null);
   const [draft, setDraft] = useState<VoiceConfigInput | null>(null);
   const [key, setKey] = useState("");
   const [savedKey, setSavedKey] = useState("");
   const [showKey, setShowKey] = useState(false);
+  const [geminiKey, setGeminiKey] = useState("");
+  const [savedGeminiKey, setSavedGeminiKey] = useState("");
+  const [showGeminiKey, setShowGeminiKey] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-  const [path, setPath] = useState("");
+  const [error, setError] = useState("");
+
   const dirty =
     !!value &&
     !!draft &&
-    (JSON.stringify(draft) !== JSON.stringify(cloneInput(value)) ||
-      key !== savedKey);
+    (JSON.stringify(draft) !== JSON.stringify(normalizeVoiceDraft(value)) ||
+      key !== savedKey ||
+      geminiKey !== savedGeminiKey);
 
   const load = async () => {
     setBusy(true);
     try {
-      const all = await listVoiceConfig();
-      const next = all[SCOPE];
+      const next = await listVoiceConfig();
       setValue(next);
-      setDraft(cloneInput(next));
-      setPath(all.path);
-      const secret = next.hasKey ? await readVoiceSecret(SCOPE) : "";
+      setDraft(normalizeVoiceDraft(next));
+      const [secret, gSecret] = await Promise.all([
+        next.hasKey ? readVoiceSecret() : Promise.resolve(""),
+        next.hasGeminiKey ? readVoiceGeminiSecret() : Promise.resolve(""),
+      ]);
       setKey(secret);
       setSavedKey(secret);
       setShowKey(false);
-      setMessage("");
-    } catch (error) {
-      setMessage(String(error));
+      setGeminiKey(gSecret);
+      setSavedGeminiKey(gSecret);
+      setShowGeminiKey(false);
+      setError("");
+    } catch (err) {
+      setError(String(err));
     } finally {
       setBusy(false);
     }
@@ -93,13 +105,72 @@ export function VoiceSettingsPanel({
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
 
+  useEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
+
+  const save = async () => {
+    if (!draft) return;
+    setBusy(true);
+    try {
+      const payload: VoiceConfigInput = {
+        ...draft,
+        enabled: draft.asr.enabled || draft.tts.enabled,
+        asr: { ...draft.asr, provider: resolveAsrProvider(draft) },
+        key,
+        geminiKey,
+      };
+      const next = await saveVoiceConfig(payload);
+      notifyVoiceConfigChanged(next);
+      setValue(next);
+      setDraft(normalizeVoiceDraft(next));
+      const [secret, gSecret] = await Promise.all([
+        next.hasKey ? readVoiceSecret() : Promise.resolve(""),
+        next.hasGeminiKey ? readVoiceGeminiSecret() : Promise.resolve(""),
+      ]);
+      setKey(secret);
+      setSavedKey(secret);
+      setShowKey(false);
+      setGeminiKey(gSecret);
+      setSavedGeminiKey(gSecret);
+      setShowGeminiKey(false);
+      setError("");
+      toast.success(t("Voice config saved"));
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmRefresh = () => {
+    if (!dirty) {
+      void load();
+      return;
+    }
+    void confirmDialog(t("You have unsaved voice settings. Reload anyway?"), {
+      title: t("Unsaved changes title"),
+      kind: "warning",
+    }).then((confirmed) => {
+      if (confirmed) void load();
+    });
+  };
+
+  useImperativeHandle(actionRef, () => ({
+    refresh: confirmRefresh,
+    save: () => void save(),
+  }));
+
   if (!value || !draft) {
     return (
       <div className="p-4 text-xs text-muted-foreground">
-        正在读取小米语音配置…
+        {t("Reading voice config…")}
       </div>
     );
   }
+
+  const mimoAsrOn = isProviderAsrEnabled(draft, "mimo");
+  const geminiAsrOn = isProviderAsrEnabled(draft, "gemini_live");
 
   const updateAsr = (change: Partial<AsrConfig>) => {
     setDraft((current) =>
@@ -107,412 +178,252 @@ export function VoiceSettingsPanel({
     );
   };
   const updateTts = (change: Partial<TtsConfig>) => {
-    setDraft((current) =>
-      current ? { ...current, tts: { ...current.tts, ...change } } : current,
-    );
-  };
-  const save = async () => {
-    setBusy(true);
-    try {
-      const all = await saveVoiceConfig(SCOPE, { ...draft, key });
-      const next = all[SCOPE];
-      notifyVoiceScopeConfigChanged(next);
-      setValue(next);
-      setDraft(cloneInput(next));
-      const secret = next.hasKey ? await readVoiceSecret(SCOPE) : "";
-      setKey(secret);
-      setSavedKey(secret);
-      setShowKey(false);
-      setMessage("已保存");
-      toast.success("Agent 语音配置已保存");
-    } catch (error) {
-      setMessage(String(error));
-    } finally {
-      setBusy(false);
-    }
+    setDraft((current) => {
+      if (!current) return current;
+      const nextTts = { ...current.tts, ...change };
+      return {
+        ...current,
+        enabled: current.asr.enabled || nextTts.enabled,
+        tts: nextTts,
+      };
+    });
   };
 
-  if (embedded) {
-    return (
-      <div className="space-y-4">
+  const toggleShowKey = () =>
+    void (async () => {
+      if (showKey) {
+        setShowKey(false);
+        return;
+      }
+      if (!key && value.hasKey) setKey(await readVoiceSecret());
+      setShowKey(true);
+    })();
+
+  const toggleShowGeminiKey = () =>
+    void (async () => {
+      if (showGeminiKey) {
+        setShowGeminiKey(false);
+        return;
+      }
+      if (!geminiKey && value.hasGeminiKey)
+        setGeminiKey(await readVoiceGeminiSecret());
+      setShowGeminiKey(true);
+    })();
+
+  const mimoActive = mimoAsrOn || draft.tts.enabled;
+  const mimoStatusLabel =
+    mimoAsrOn && draft.tts.enabled
+      ? t("Active input · playback on")
+      : mimoAsrOn
+        ? t("Active input")
+        : draft.tts.enabled
+          ? t("Playback on")
+          : t("Disabled");
+
+  const content = (
+    <div className="space-y-3">
+      {!hideHeader && (
         <SettingSectionHeader
-          title="小米语音"
-          description="一个 API Key 用于桌面 Agent 工作区的流式识别和朗读。"
+          title={t("Voice")}
           actions={
             <div className="flex items-center gap-1.5">
               <Button
-                size="sm"
-                variant="ghost"
-                disabled={busy}
-                onClick={() => {
-                  if (!dirty) {
-                    void load();
-                    return;
-                  }
-                  void confirmDialog("有未保存的语音设置，确定刷新？", {
-                    title: "未保存的更改",
-                    kind: "warning",
-                  }).then((confirmed) => {
-                    if (confirmed) void load();
-                  });
-                }}
-              >
-                <HugeiconsIcon icon={Refresh01Icon} size={14} />
-                刷新
-              </Button>
-              <Button size="sm" disabled={busy} onClick={() => void save()}>
-                <HugeiconsIcon icon={FloppyDiskIcon} size={14} />
-                保存
-              </Button>
-            </div>
-          }
-        />
-        <SettingCard>
-          <SettingRow
-            htmlFor="voice-enabled-switch"
-            title="启用小米语音"
-            description="开启后可使用下方的流式语音输入与消息朗读。"
-            control={
-              <Switch
-                id="voice-enabled-switch"
-                checked={draft.enabled}
-                onCheckedChange={(enabled) =>
-                  setDraft((current) =>
-                    current ? { ...current, enabled } : current,
-                  )
-                }
-                disabled={busy}
-                aria-label="启用小米语音"
-              />
-            }
-          />
-          <SettingRow
-            title="API Key"
-            description={
-              <span className="font-mono text-[10px]" title={path}>
-                {path}
-              </span>
-            }
-          >
-            <div className="flex items-center gap-2">
-              <Input
-                type={showKey ? "text" : "password"}
-                value={key}
-                placeholder="填写小米 MiMo API Key"
-                disabled={busy}
-                autoComplete="off"
-                onChange={(event) => setKey(event.target.value)}
-              />
-              <Button
-                type="button"
-                variant="ghost"
                 size="icon-sm"
+                variant="ghost"
                 disabled={busy}
-                aria-label={showKey ? "隐藏 API Key" : "查看 API Key"}
-                title={showKey ? "隐藏 API Key" : "查看 API Key"}
-                onClick={() =>
-                  void (async () => {
-                    if (showKey) {
-                      setShowKey(false);
-                      return;
-                    }
-                    if (!key && value.hasKey)
-                      setKey(await readVoiceSecret(SCOPE));
-                    setShowKey(true);
-                  })()
-                }
+                title={t("Refresh")}
+                aria-label={t("Refresh")}
+                onClick={confirmRefresh}
               >
                 <HugeiconsIcon
-                  icon={showKey ? ViewOffIcon : ViewIcon}
+                  icon={Refresh01Icon}
                   size={14}
+                  className={busy ? "animate-spin" : undefined}
                 />
               </Button>
+              <Button
+                size="xs"
+                disabled={busy || !dirty}
+                onClick={() => void save()}
+              >
+                <HugeiconsIcon icon={FloppyDiskIcon} size={13} />
+                {t("Save")}
+              </Button>
             </div>
-          </SettingRow>
-          <SettingRow
-            title="语音输入"
-            description="在输入框中使用流式语音识别转文字。"
-            control={
-              <div className="flex items-center gap-2">
-                <Select
-                  value={draft.asr.language}
-                  onValueChange={(language) =>
-                    updateAsr({ language: language as AsrConfig["language"] })
-                  }
-                  disabled={busy || !draft.enabled}
-                >
-                  <SelectTrigger
-                    size="sm"
-                    aria-label="识别语言"
-                    className="w-24"
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="zh">中文</SelectItem>
-                    <SelectItem value="en">英文</SelectItem>
-                    <SelectItem value="auto">自动检测</SelectItem>
-                  </SelectContent>
-                </Select>
-                <Switch
-                  checked={draft.asr.enabled}
-                  onCheckedChange={(enabled) => updateAsr({ enabled })}
-                  disabled={busy || !draft.enabled}
-                  aria-label="启用语音输入"
-                />
-              </div>
-            }
-          />
-          <SettingRow
-            title="语音播放"
-            description="开启后，在助手回复下方显示朗读图标按钮。"
-            control={
-              <div className="flex items-center gap-2">
-                <Select
-                  value={draft.tts.voice}
-                  onValueChange={(voice) => updateTts({ voice })}
-                  disabled={busy || !draft.enabled}
-                >
-                  <SelectTrigger
-                    size="sm"
-                    aria-label="朗读音色"
-                    className="w-24"
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {VOICE_OPTIONS.map(([id, label]) => (
-                      <SelectItem key={id} value={id}>
-                        {label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <Select
-                  value={draft.tts.mode}
-                  onValueChange={(mode) =>
-                    updateTts({ mode: mode as TtsConfig["mode"] })
-                  }
-                  disabled={busy || !draft.enabled}
-                >
-                  <SelectTrigger
-                    size="sm"
-                    aria-label="播放方式"
-                    className="w-28"
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="manual">点击播放</SelectItem>
-                    <SelectItem value="auto">自动播放</SelectItem>
-                  </SelectContent>
-                </Select>
-                <Switch
-                  checked={draft.tts.enabled}
-                  onCheckedChange={(enabled) => updateTts({ enabled })}
-                  disabled={busy || !draft.enabled}
-                  aria-label="启用语音播放"
-                />
-              </div>
-            }
-          />
-        </SettingCard>
-        {message && (
-          <p className="text-[11px] text-muted-foreground">{message}</p>
-        )}
-      </div>
-    );
-  }
+          }
+        />
+      )}
 
-  return (
-    <div
-      className={
-        embedded
-          ? "rounded-lg border border-border/70 p-3"
-          : "reader-scrollbar min-h-0 flex-1 overflow-auto p-3 sm:p-4"
-      }
-    >
-      <div
-        className={
-          embedded
-            ? "mb-3 flex items-start gap-3"
-            : "mb-4 flex items-start gap-3"
+      {error && (
+        <SettingNote tone="destructive" role="alert">
+          {error}
+        </SettingNote>
+      )}
+
+      <SettingDisclosure
+        title={t("Xiaomi MiMo")}
+        defaultOpen={mimoActive || !geminiAsrOn}
+        summary={
+          <SettingStatusText
+            tone={mimoActive ? "active" : "muted"}
+            label={mimoStatusLabel}
+          />
         }
       >
-        {!embedded && (
-          <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-accent/15 text-accent">
-            <HugeiconsIcon icon={VolumeHighIcon} size={17} />
-          </div>
-        )}
-        <div className="min-w-0 flex-1">
-          <h2
-            className={embedded ? "text-xs font-medium" : "text-sm font-medium"}
-          >
-            小米语音
-          </h2>
-          <p
-            className={
-              embedded
-                ? "mt-1 text-[11px] text-muted-foreground"
-                : "mt-1 text-xs text-muted-foreground"
-            }
-          >
-            一个 API Key 用于桌面 Agent
-            工作区的流式识别和朗读。沿用原有默认语音配置。
-          </p>
-        </div>
-        <Switch
-          checked={draft.enabled}
-          onCheckedChange={(enabled) =>
-            setDraft((current) => (current ? { ...current, enabled } : current))
-          }
-          disabled={busy}
-          aria-label="启用小米语音"
-        />
-      </div>
-
-      <section className="space-y-2 rounded-lg border border-border/70 p-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <HugeiconsIcon icon={Key01Icon} size={14} />
-          <h3 className="shrink-0 text-xs font-medium">API Key</h3>
-          <p
-            className="min-w-0 flex-1 truncate text-right text-[10px] text-muted-foreground"
-            title={path}
-          >
-            {path}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Input
-            type={showKey ? "text" : "password"}
+        <SettingRow htmlFor="voice-mimo-key" title="API Key">
+          <SettingSecretInput
+            id="voice-mimo-key"
+            toggleLabel="API Key"
             value={key}
-            placeholder="填写小米 MiMo API Key"
+            placeholder={t("Enter API Key")}
+            show={showKey}
             disabled={busy}
-            autoComplete="off"
-            onChange={(event) => setKey(event.target.value)}
+            onChange={setKey}
+            onToggleShow={toggleShowKey}
           />
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            disabled={busy}
-            aria-label={showKey ? "隐藏 API Key" : "查看 API Key"}
-            title={showKey ? "隐藏 API Key" : "查看 API Key"}
-            onClick={() =>
-              void (async () => {
-                if (showKey) {
-                  setShowKey(false);
-                  return;
-                }
-                if (!key && value.hasKey) setKey(await readVoiceSecret(SCOPE));
-                setShowKey(true);
-              })()
+        </SettingRow>
+        <SettingRow
+          htmlFor="voice-mimo-asr-switch"
+          title={t("Voice input")}
+          control={
+            <Switch
+              id="voice-mimo-asr-switch"
+              checked={mimoAsrOn}
+              onCheckedChange={(enabled) =>
+                setDraft((current) =>
+                  current
+                    ? toggleProviderAsr(current, "mimo", enabled)
+                    : current,
+                )
+              }
+              disabled={busy}
+              aria-label={t("Enable Xiaomi MiMo voice input")}
+            />
+          }
+        />
+        {mimoAsrOn && (
+          <SettingRow
+            indented
+            title={t("Recognition language")}
+            control={
+              <SettingSelect<AsrConfig["language"]>
+                value={draft.asr.language}
+                ariaLabel={t("Recognition language")}
+                disabled={busy}
+                onValueChange={(language) => updateAsr({ language })}
+                options={[
+                  { value: "zh", label: t("Chinese") },
+                  { value: "en", label: t("English") },
+                  { value: "auto", label: t("Auto detect") },
+                ]}
+              />
             }
-          >
-            <HugeiconsIcon icon={showKey ? ViewOffIcon : ViewIcon} size={14} />
-          </Button>
-        </div>
-      </section>
-
-      <div className="mt-3 grid grid-cols-1 gap-2">
-        <section className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border/70 p-3">
-          <h3 className="shrink-0 text-xs font-medium">语音输入</h3>
-          <Select
-            value={draft.asr.language}
-            onValueChange={(language) =>
-              updateAsr({ language: language as AsrConfig["language"] })
-            }
-            disabled={busy || !draft.enabled}
-          >
-            <SelectTrigger aria-label="识别语言" className="w-24">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="zh">中文</SelectItem>
-              <SelectItem value="en">英文</SelectItem>
-              <SelectItem value="auto">自动检测</SelectItem>
-            </SelectContent>
-          </Select>
-          <Switch
-            checked={draft.asr.enabled}
-            onCheckedChange={(enabled) => updateAsr({ enabled })}
-            disabled={busy || !draft.enabled}
-            className="ml-auto shrink-0"
-            aria-label="启用语音输入"
           />
-        </section>
-        <section className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border/70 p-3">
-          <h3 className="shrink-0 text-xs font-medium">语音播放</h3>
-          <Select
-            value={draft.tts.voice}
-            onValueChange={(voice) => updateTts({ voice })}
-            disabled={busy || !draft.enabled}
-          >
-            <SelectTrigger aria-label="朗读音色" className="w-24">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {VOICE_OPTIONS.map(([id, label]) => (
-                <SelectItem key={id} value={id}>
-                  {label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Select
-            value={draft.tts.mode}
-            onValueChange={(mode) =>
-              updateTts({ mode: mode as TtsConfig["mode"] })
-            }
-            disabled={busy || !draft.enabled}
-          >
-            <SelectTrigger aria-label="播放方式" className="w-28">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="manual">点击播放</SelectItem>
-              <SelectItem value="auto">自动播放</SelectItem>
-            </SelectContent>
-          </Select>
-          <Switch
-            checked={draft.tts.enabled}
-            onCheckedChange={(enabled) => updateTts({ enabled })}
-            disabled={busy || !draft.enabled}
-            className="ml-auto shrink-0"
-            aria-label="启用语音播放"
-          />
-        </section>
-      </div>
-
-      <div className="mt-4 flex flex-wrap items-center gap-2">
-        <Button size="sm" disabled={busy} onClick={() => void save()}>
-          <HugeiconsIcon icon={FloppyDiskIcon} size={14} />
-          保存
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={busy}
-          onClick={() => {
-            if (!dirty) {
-              void load();
-              return;
-            }
-            void confirmDialog("有未保存的语音设置，确定刷新？", {
-              title: "未保存的更改",
-              kind: "warning",
-            }).then((confirmed) => {
-              if (confirmed) void load();
-            });
-          }}
-        >
-          <HugeiconsIcon icon={Refresh01Icon} size={14} />
-          刷新
-        </Button>
-        {message && (
-          <span className="text-[10px] text-muted-foreground">{message}</span>
         )}
-      </div>
+        <SettingRow
+          htmlFor="voice-mimo-tts-switch"
+          title={t("Voice playback")}
+          control={
+            <Switch
+              id="voice-mimo-tts-switch"
+              checked={draft.tts.enabled}
+              onCheckedChange={(enabled) => updateTts({ enabled })}
+              disabled={busy}
+              aria-label={t("Enable voice playback")}
+            />
+          }
+        />
+        {draft.tts.enabled && (
+          <>
+            <SettingRow
+              indented
+              title={t("Playback voice")}
+              control={
+                <SettingSelect
+                  value={draft.tts.voice}
+                  ariaLabel={t("Playback voice")}
+                  disabled={busy}
+                  onValueChange={(voice) => updateTts({ voice })}
+                  options={VOICE_OPTIONS.map(([id, label]) => ({
+                    value: id,
+                    label: id === "mimo_default" ? t(label) : label,
+                  }))}
+                />
+              }
+            />
+            <SettingRow
+              indented
+              title={t("Playback mode")}
+              control={
+                <SettingSelect<TtsConfig["mode"]>
+                  value={draft.tts.mode}
+                  ariaLabel={t("Playback mode")}
+                  disabled={busy}
+                  onValueChange={(mode) => updateTts({ mode })}
+                  options={[
+                    { value: "manual", label: t("Click to play") },
+                    { value: "auto", label: t("Auto play") },
+                  ]}
+                />
+              }
+            />
+          </>
+        )}
+      </SettingDisclosure>
+
+      <SettingDisclosure
+        title="Gemini Live"
+        defaultOpen={geminiAsrOn || Boolean(geminiKey)}
+        summary={
+          <SettingStatusText
+            tone={geminiAsrOn ? "active" : "muted"}
+            label={geminiAsrOn ? t("Active input") : t("Disabled")}
+          />
+        }
+      >
+        <SettingRow htmlFor="voice-gemini-key" title="API Key">
+          <SettingSecretInput
+            id="voice-gemini-key"
+            toggleLabel="API Key"
+            value={geminiKey}
+            placeholder={t("Enter API Key")}
+            show={showGeminiKey}
+            disabled={busy}
+            onChange={setGeminiKey}
+            onToggleShow={toggleShowGeminiKey}
+          />
+        </SettingRow>
+        <SettingRow
+          htmlFor="voice-gemini-asr-switch"
+          title={t("Voice input")}
+          info={t(
+            "Realtime streaming transcription with auto language detection",
+          )}
+          control={
+            <Switch
+              id="voice-gemini-asr-switch"
+              checked={geminiAsrOn}
+              onCheckedChange={(enabled) =>
+                setDraft((current) =>
+                  current
+                    ? toggleProviderAsr(current, "gemini_live", enabled)
+                    : current,
+                )
+              }
+              disabled={busy}
+              aria-label={t("Enable Gemini Live voice input")}
+            />
+          }
+        />
+      </SettingDisclosure>
+    </div>
+  );
+
+  if (embedded) return content;
+
+  return (
+    <div className="reader-scrollbar min-h-0 flex-1 overflow-auto p-3 sm:p-4">
+      {content}
     </div>
   );
 }

@@ -2,7 +2,7 @@
 //! Includes redundant readable keys/columns alongside primary keys for durability and direct inspection.
 
 use rusqlite::params;
-use serde::{Deserialize, Serialize};
+use codev_db::inspect::{DbOverview, DbRowsPage, DbSqlResult};
 use codev_db::notepad::{self, NotepadSnapshot};
 use codev_db::SharedDb;
 #[cfg(test)]
@@ -10,7 +10,7 @@ use serde_json::json;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
@@ -29,16 +29,6 @@ fn infer_ui_category(key: &str) -> String {
     } else {
         head.chars().take(48).collect()
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShellHistoryRow {
-    pub shell: String,
-    pub cwd: String,
-    pub command: String,
-    pub hit_count: i64,
-    pub last_used_at: i64,
 }
 
 pub struct AppDb {
@@ -111,21 +101,8 @@ impl AppDb {
 
     pub fn set_ui(&self, key: &str, value: &str) -> Result<(), String> {
         let category = infer_ui_category(key);
-        let value_len = value.len() as i64;
-        self.db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO ui_state_kv(key, value, category, value_len, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(key) DO UPDATE SET
-                     value=excluded.value,
-                     category=excluded.category,
-                     value_len=excluded.value_len,
-                     updated_at=excluded.updated_at",
-                params![key, value, category, value_len, now_ms()],
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(())
-        })
+        self.db
+            .with_conn(|conn| codev_db::ui_state::set_ui_raw(conn, key, value, &category))
     }
 
     fn maybe_migrate_legacy_ui_state(&mut self) -> Result<(), String> {
@@ -157,78 +134,18 @@ impl AppDb {
         self.set_meta("legacy_ui_state_imported", "done")?;
         Ok(())
     }
-
-    pub fn record_shell_command(
-        &self,
-        shell: &str,
-        cwd: &str,
-        command: &str,
-    ) -> Result<(), String> {
-        let cmd = command.trim();
-        if cmd.is_empty() {
-            return Ok(());
-        }
-        let shell_key = if shell.trim().is_empty() {
-            "default"
-        } else {
-            shell.trim()
-        };
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        self.db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO shell_history_entries(shell, cwd, command, cmd_lower, hit_count, last_used_at)
-                 VALUES (?1, ?2, ?3, ?4, 1, ?5)
-                 ON CONFLICT(shell, command) DO UPDATE SET
-                     cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE shell_history_entries.cwd END,
-                     hit_count = shell_history_entries.hit_count + 1,
-                     last_used_at = MAX(shell_history_entries.last_used_at, excluded.last_used_at)",
-                params![shell_key, cwd.trim(), cmd, cmd.to_lowercase(), ts],
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(())
-        })
-    }
-
-    pub fn load_shell_commands(&self, limit: usize) -> Result<Vec<ShellHistoryRow>, String> {
-        self.db.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT shell, cwd, command, hit_count, last_used_at
-                     FROM shell_history_entries
-                     ORDER BY last_used_at DESC
-                     LIMIT ?1",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([limit as i64], |r| {
-                    Ok(ShellHistoryRow {
-                        shell: r.get(0)?,
-                        cwd: r.get(1)?,
-                        command: r.get(2)?,
-                        hit_count: r.get(3)?,
-                        last_used_at: r.get(4)?,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())
-        })
-    }
 }
 
 #[derive(Default)]
 pub struct AppDbState {
-    inner: Mutex<Option<AppDb>>,
+    inner: OnceLock<AppDb>,
 }
 
 impl AppDbState {
     pub fn init_dir(&self, dir: &Path) -> Result<(), String> {
-        let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
-        if guard.is_none() {
-            *guard = Some(AppDb::open(dir)?);
+        if self.inner.get().is_none() {
+            let db = AppDb::open(dir)?;
+            let _ = self.inner.set(db);
         }
         Ok(())
     }
@@ -238,13 +155,18 @@ impl AppDbState {
         app: &AppHandle,
         f: impl FnOnce(&mut AppDb) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
-        if guard.is_none() {
+        let db = if let Some(existing) = self.inner.get() {
+            existing
+        } else {
             let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-            *guard = Some(AppDb::open(&dir)?);
-        }
-        let db = guard.as_mut().ok_or("数据库未初始化")?;
-        f(db)
+            let opened = AppDb::open(&dir)?;
+            let _ = self.inner.set(opened);
+            self.inner.get().ok_or("数据库未初始化")?
+        };
+        let mut handle = AppDb {
+            db: db.shared_db(),
+        };
+        f(&mut handle)
     }
 
     pub fn shared_db(&self, app: &AppHandle) -> Result<SharedDb, String> {
@@ -252,27 +174,36 @@ impl AppDbState {
     }
 
     pub fn with_opened_db<T>(&self, f: impl FnOnce(&mut AppDb) -> Result<T, String>) -> Option<T> {
-        let mut guard = self.inner.lock().ok()?;
-        let db = guard.as_mut()?;
-        f(db).ok()
+        let db = self.inner.get()?;
+        let mut handle = AppDb {
+            db: db.shared_db(),
+        };
+        f(&mut handle).ok()
     }
 }
 
 #[tauri::command]
-pub fn app_db_notepad_load(
-    app: AppHandle,
-    state: tauri::State<'_, AppDbState>,
-) -> Result<NotepadSnapshot, String> {
-    state.with_db(&app, AppDb::load_notepad)
+pub async fn app_db_notepad_load(app: AppHandle) -> Result<NotepadSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppDbState>();
+        state.with_db(&app, AppDb::load_notepad)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn app_db_notepad_save(
+pub async fn app_db_notepad_save(
     app: AppHandle,
-    state: tauri::State<'_, AppDbState>,
     pad: NotepadSnapshot,
 ) -> Result<u32, String> {
-    let revision = state.with_db(&app, |db| db.save_notepad(&pad))?;
+    let app_clone = app.clone();
+    let revision = tauri::async_runtime::spawn_blocking(move || {
+        let state = app_clone.state::<AppDbState>();
+        state.with_db(&app_clone, |db| db.save_notepad(&pad))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if let Some(host) = app.state::<super::agent_host::AgentHostState>().core() {
         host.notepad_changed(revision);
     }
@@ -280,21 +211,77 @@ pub fn app_db_notepad_save(
 }
 
 #[tauri::command]
-pub fn app_db_ui_load_all(
-    app: AppHandle,
-    state: tauri::State<'_, AppDbState>,
-) -> Result<HashMap<String, String>, String> {
-    state.with_db(&app, |db| db.load_ui_all())
+pub async fn app_db_ui_load_all(app: AppHandle) -> Result<HashMap<String, String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppDbState>();
+        state.with_db(&app, |db| db.load_ui_all())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn app_db_ui_set(
+pub async fn app_db_ui_set(app: AppHandle, key: String, value: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppDbState>();
+        state.with_db(&app, |db| db.set_ui(&key, &value))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn app_db_inspect_overview(
     app: AppHandle,
     state: tauri::State<'_, AppDbState>,
-    key: String,
-    value: String,
-) -> Result<(), String> {
-    state.with_db(&app, |db| db.set_ui(&key, &value))
+) -> Result<DbOverview, String> {
+    let db_path = state.with_db(&app, |db| Ok(db.shared_db().db_path()))?;
+    tauri::async_runtime::spawn_blocking(move || codev_db::inspect::inspect_overview(&db_path))
+        .await
+        .map_err(|e| format!("数据库概览任务失败: {e}"))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn app_db_inspect_table(
+    app: AppHandle,
+    state: tauri::State<'_, AppDbState>,
+    table: String,
+    search: Option<String>,
+    sort_by: Option<String>,
+    sort_desc: Option<bool>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<DbRowsPage, String> {
+    let db_path = state.with_db(&app, |db| Ok(db.shared_db().db_path()))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        codev_db::inspect::inspect_table_rows(
+            &db_path,
+            &table,
+            search.as_deref(),
+            sort_by.as_deref(),
+            sort_desc.unwrap_or(false),
+            limit.unwrap_or(100),
+            offset.unwrap_or(0),
+        )
+    })
+    .await
+    .map_err(|e| format!("数据库表查询任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn app_db_inspect_sql(
+    app: AppHandle,
+    state: tauri::State<'_, AppDbState>,
+    sql: String,
+    max_rows: Option<usize>,
+) -> Result<DbSqlResult, String> {
+    let db_path = state.with_db(&app, |db| Ok(db.shared_db().db_path()))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        codev_db::inspect::run_readonly_sql(&db_path, &sql, max_rows.unwrap_or(200))
+    })
+    .await
+    .map_err(|e| format!("只读 SQL 查询任务失败: {e}"))?
 }
 
 #[cfg(test)]
@@ -375,13 +362,5 @@ mod tests {
             })
             .unwrap();
         assert_eq!(cat, "dock");
-
-        db.record_shell_command("pwsh", "D:/repo", "pnpm test")
-            .unwrap();
-        db.record_shell_command("pwsh", "D:/repo", "pnpm test")
-            .unwrap();
-        let hist = db.load_shell_commands(10).unwrap();
-        assert_eq!(hist.len(), 1);
-        assert_eq!(hist[0].hit_count, 2);
     }
 }

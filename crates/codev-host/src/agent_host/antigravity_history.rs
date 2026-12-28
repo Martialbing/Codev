@@ -154,6 +154,7 @@ fn discover_source(app_root: &Path, id_prefix: &str) -> Result<Vec<(PathBuf, Ses
             temporary: false,
             updated_at,
             preferences: SessionPreferences::default(),
+            subagent: None,
         }));
     }
     Ok(found)
@@ -471,7 +472,7 @@ pub fn is_legacy_desktop_path(path: &str) -> bool {
 }
 
 pub fn has_indexed_history(binding: &SessionBinding) -> bool {
-    binding.harness_id == "acp:antigravity"
+    super::driver::driver_for(&binding.harness_id).is_antigravity()
         && binding
             .native_session_path
             .as_deref()
@@ -500,6 +501,7 @@ mod tests {
             temporary: false,
             updated_at: 0,
             preferences: SessionPreferences::default(),
+            subagent: None,
         };
         assert!(is_legacy_desktop_path(binding.native_session_path.as_deref().unwrap()));
         assert!(!has_indexed_history(&binding));

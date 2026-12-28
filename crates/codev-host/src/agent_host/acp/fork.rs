@@ -6,8 +6,13 @@ use super::super::{
     protocol::*,
     providers, registry,
 };
-use super::antigravity::{antigravity_client_info, apply_provider_scope_to_view, detect_agy_cli_version};
-use super::codex::{build_codex_fork_meta, find_codex_rollout_path};
+use super::antigravity::{
+    antigravity_client_info, apply_provider_scope_to_view, build_antigravity_fork_meta,
+    detect_agy_cli_version, parse_semver3,
+};
+use super::codex::{
+    build_codex_fork_meta, find_codex_rollout_path, latest_completed_codex_assistant_entry,
+};
 use super::protocol::{apply_session, format_acp_error, with_auth_hint, TIMEOUT};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -19,21 +24,21 @@ impl Host {
         id: &str,
         source: &SessionBinding,
         title: &str,
-        entry_id: Option<String>,
+        mut entry_id: Option<String>,
     ) -> Result<SessionView, String> {
-        let is_antigravity = crate::agent_host::driver::driver_for(&source.harness_id).is_antigravity();
+        let driver = crate::agent_host::driver::driver_for(&source.harness_id);
+        let is_antigravity = driver.is_antigravity();
         let cwd = self.session_cwd(id).ok_or("工作目录不存在")?;
-        let runtime = { lock(&self.runtimes).get(id).cloned() };
-        let source_gate = match runtime.as_ref() {
-            Some(runtime) => Some(runtime.gate.lock().await),
-            None => None,
-        };
         let snapshot = self.view(id)?;
-        if snapshot.busy() {
+        if matches!(snapshot.state.as_str(), "starting" | "compacting") {
+            return Err("会话正在启动或压缩中，请稍后再分叉".into());
+        }
+        let live = snapshot.busy();
+        if live && !driver.supports_live_fork() {
             return Err(if is_antigravity {
-                "请在空闲的 Antigravity 会话中分叉"
+                "Antigravity 暂不支持运行中分叉，请等待当前回复完成"
             } else {
-                "请在空闲的 Codex 会话中分叉"
+                "当前代理暂不支持运行中分叉，请等待当前回复完成"
             }
             .into());
         }
@@ -45,9 +50,6 @@ impl Host {
                 .is_some_and(antigravity_history::is_legacy_desktop_path)
         {
             return Err("已禁用 Antigravity 桌面端会话读写，请新建或使用 CLI 独立会话".into());
-        }
-        if is_antigravity && entry_id.is_some() {
-            return Err("Antigravity ACP 目前仅支持整会话分叉，暂不支持从指定历史消息处截断分叉".into());
         }
         let source_native_id = snapshot
             .binding
@@ -64,13 +66,31 @@ impl Host {
         {
             return Err("会话尚未写入可分叉的原生消息".into());
         }
+        if live && !is_antigravity {
+            if let Some(ref eid) = entry_id {
+                let in_progress = snapshot.messages.iter().any(|m| {
+                    (m.source_event_id.as_deref() == Some(eid.as_str()) || m.id == *eid)
+                        && matches!(m.status.as_str(), "streaming" | "running" | "pending")
+                });
+                if in_progress {
+                    return Err("该消息仍在生成中，请等待完成或从已完成的历史回复分叉".into());
+                }
+            } else {
+                let resolved = latest_completed_codex_assistant_entry(&snapshot.messages)
+                    .ok_or("首轮回复尚未完成，暂无可分叉的历史节点")?;
+                entry_id = Some(resolved);
+            }
+        }
         let (fork_meta, fallback_messages, fallback_offset) = if let Some(ref eid) = entry_id {
-            let (meta, target_idx) = build_codex_fork_meta(&snapshot.messages, eid)?;
+            let (meta, target_idx) = if is_antigravity {
+                build_antigravity_fork_meta(&snapshot.messages, eid)?
+            } else {
+                build_codex_fork_meta(&snapshot.messages, eid)?
+            };
             (Some(meta), snapshot.messages[..=target_idx].to_vec(), 0)
         } else {
             (None, snapshot.messages.clone(), snapshot.history_offset)
         };
-        drop(source_gate);
 
         let descriptor = self
             .harnesses()
@@ -129,7 +149,7 @@ impl Host {
                 .take(12)
                 .collect();
             let temp_root = std::env::temp_dir().join(format!("cv-agy-fork-{short_key}"));
-            if std::fs::create_dir_all(&temp_root).is_ok() {
+            if tokio::fs::create_dir_all(&temp_root).await.is_ok() {
                 let temp_str = temp_root.to_string_lossy().into_owned();
                 if cfg!(windows) {
                     environment.push(("TEMP", Some(temp_str.clone())));
@@ -151,7 +171,7 @@ impl Host {
             Ok(v) => v,
             Err(error) => {
                 if let Some(dir) = agy_temp_dir.take() {
-                    let _ = std::fs::remove_dir_all(dir);
+                    let _ = tokio::fs::remove_dir_all(dir).await;
                 }
                 return Err(error);
             }
@@ -204,15 +224,36 @@ impl Host {
                 }
                 .into());
             }
+            if is_antigravity && fork_meta.is_some() {
+                if let Some(ver) = initialize
+                    .pointer("/agentInfo/version")
+                    .and_then(Value::as_str)
+                    .and_then(parse_semver3)
+                {
+                    if ver < (1, 5, 28) {
+                        return Err(
+                            "当前 Antigravity CLI 版本不支持消息节点分叉，请升级 agy 至 1.5.28 或更高版本"
+                                .into(),
+                        );
+                    }
+                }
+            }
             if !is_antigravity {
                 if let Some(provider) = providers::selected(self, &source.harness_id)? {
                     providers::apply_codex_bridge(&bridge, Some(&provider)).await?;
                 }
             }
+            let data_dir = self.directory.clone();
+            let cwd_for_mcp = cwd.clone();
+            let mcp_servers = tokio::task::spawn_blocking(move || {
+                super::mcp::discover_acp_mcp_servers(&data_dir, &cwd_for_mcp)
+            })
+            .await
+            .unwrap_or_default();
             let mut params = json!({
                 "sessionId": source_native_id,
                 "cwd": cwd,
-                "mcpServers": [],
+                "mcpServers": mcp_servers,
             });
             if let Some(meta) = fork_meta {
                 params["_meta"] = meta;

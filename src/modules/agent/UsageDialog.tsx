@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import Analytics01Icon from "@hugeicons/core-free-icons/Analytics01Icon";
+import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isTauri } from "@/shared/ipc";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -23,6 +26,7 @@ import {
 } from "@/components/ui/tooltip";
 import { HarnessIcon } from "./HarnessIcon";
 import { useAgentStore } from "./store";
+import { HOST_OPS } from "@/shared/host-rpc";
 
 type Totals = {
   requests: number;
@@ -45,19 +49,13 @@ type Row = {
   cost: number | null;
   durationMs: number | null;
   firstTokenMs: number | null;
+  purpose?: string;
 };
 type Group = {
   name: string;
   requests: number;
   tokens: number;
   cost: number | null;
-};
-type Price = {
-  model: string;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
 };
 type Data = {
   totals: Totals;
@@ -70,8 +68,8 @@ type Data = {
   }>;
   providers: Group[];
   models: Group[];
+  purposes?: Group[];
   options: Array<{ model: string; provider: string; source: string }>;
-  prices: Price[];
 };
 type Sync = {
   updated: number;
@@ -85,6 +83,27 @@ const sourceNames: Record<string, string> = {
   codex: "Codex",
   agy: "Antigravity",
 };
+const purposeNames: Record<string, string> = {
+  chat: "对话",
+  subagent: "子代理",
+  bot: "管家",
+  cron: "定时",
+};
+
+/** Compute decode-only throughput (tok/s), subtracting TTFT when meaningful (>= 250ms). */
+export function computeDecodeTokensPerSec(
+  output: number,
+  durationMs: number | null,
+  firstTokenMs: number | null,
+): number | null {
+  if (!durationMs || durationMs <= 0 || output < 200) return null;
+  const decodeMs =
+    firstTokenMs != null && durationMs - firstTokenMs >= 250
+      ? durationMs - firstTokenMs
+      : durationMs;
+  if (decodeMs <= 0) return null;
+  return Math.round((output / decodeMs) * 1000);
+}
 const harnessIds: Record<string, string> = {
   pi: "pi",
   "pi-rust": "pi-rust",
@@ -117,20 +136,23 @@ function rangeStart(range: string, custom: string, now: number) {
 
 export function UsageDialog({
   open,
+  mode = "dialog",
   onClose,
 }: {
   open: boolean;
+  mode?: "dialog" | "window";
   onClose: () => void;
 }) {
+  const isWindow = mode === "window";
+  const hostConnected = useAgentStore((s) => s.connection === "connected");
+  const canQueryHost = !isWindow || hostConnected;
   const [range, setRange] = useState("today");
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
   const [source, setSource] = useState("");
   const [provider, setProvider] = useState("");
   const [model, setModel] = useState("");
-  const [tab, setTab] = useState<"logs" | "providers" | "models" | "prices">(
-    "logs",
-  );
+  const [tab, setTab] = useState<"logs" | "providers" | "models">("logs");
   const [metric, setMetric] = useState<"tokens" | "requests" | "cost">(
     "tokens",
   );
@@ -141,13 +163,6 @@ export function UsageDialog({
   const [now, setNow] = useState(Date.now);
   const [error, setError] = useState("");
   const [interval, setIntervalSeconds] = useState(60);
-  const [price, setPrice] = useState<Price>({
-    model: "",
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-  });
   const pending = useRef<Promise<void> | null>(null);
   const requestSequence = useRef(0);
   const start = rangeStart(range, customStart, now);
@@ -162,7 +177,7 @@ export function UsageDialog({
     try {
       const result = await useAgentStore
         .getState()
-        .command<Data>("usage.query", {
+        .command<Data>(HOST_OPS.usageQuery, {
           start,
           end,
           source,
@@ -186,7 +201,7 @@ export function UsageDialog({
       try {
         const result = await useAgentStore
           .getState()
-          .command<Sync>("usage.sync");
+          .command<Sync>(HOST_OPS.usageSync);
         setLastSync(result.syncedAt);
         setNow(Date.now());
         setError(
@@ -205,10 +220,10 @@ export function UsageDialog({
     return pending.current;
   }, []);
   useEffect(() => {
-    if (open) void refresh();
-  }, [open, refresh]);
+    if (open && canQueryHost) void refresh();
+  }, [open, canQueryHost, refresh]);
   useEffect(() => {
-    if (!open) return;
+    if (!open || !canQueryHost) return;
     void sync();
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void sync();
@@ -221,7 +236,23 @@ export function UsageDialog({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", visible);
     };
-  }, [open, interval, sync]);
+  }, [open, canQueryHost, interval, sync]);
+
+  const handleHeaderDrag = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      if (!isWindow || event.button !== 0 || !isTauri()) return;
+      if (
+        event.target instanceof Element &&
+        event.target.closest(
+          'button, a, input, textarea, select, [role="combobox"], [role="button"], [data-no-drag]',
+        )
+      ) {
+        return;
+      }
+      void getCurrentWindow().startDragging().catch(() => {});
+    },
+    [isWindow],
+  );
 
   const totals = data?.totals;
   const totalTokens = totals
@@ -290,61 +321,70 @@ export function UsageDialog({
         .map((item) => item.model),
     ),
   ];
-  const savePrice = async () => {
-    try {
-      await useAgentStore.getState().command("usage.prices.save", price);
-      setError("");
-      await refresh();
-    } catch (value) {
-      setError(String(value));
-    }
-  };
-
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(value) => {
-        if (!value) onClose();
-      }}
-    >
-      <DialogContent className="agent-usage-dialog sm:max-w-none">
-        <header className="agent-usage-header">
-          <HugeiconsIcon icon={Analytics01Icon} size={20} />
+  const content = (
+    <>
+      <header
+        className="agent-usage-header"
+        onPointerDown={handleHeaderDrag}
+        {...(isWindow
+          ? { "data-tauri-drag-region": "" }
+          : { "data-dialog-drag-handle": "" })}
+      >
+        <HugeiconsIcon icon={Analytics01Icon} size={18} />
+        {isWindow ? (
+          <h1 className="text-[14px] font-semibold tracking-tight">用量统计</h1>
+        ) : (
           <DialogTitle>用量统计</DialogTitle>
-          <span className="agent-usage-header-spacer" />
-          <span className="agent-usage-muted">
-            {lastSync
-              ? `同步于 ${new Date(lastSync * 1000).toLocaleTimeString()}`
-              : "等待同步"}
-          </span>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={syncing}
-            onClick={() => void sync()}
+        )}
+        <span className="agent-usage-header-spacer" />
+        <span className="agent-usage-muted">
+          {lastSync
+            ? `同步于 ${new Date(lastSync * 1000).toLocaleTimeString()}`
+            : canQueryHost
+              ? "等待同步"
+              : "连接代理主机中…"}
+        </span>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={syncing || !canQueryHost}
+          onClick={() => void sync()}
+        >
+          {syncing ? "同步中…" : "立即同步"}
+        </Button>
+        <Select
+          value={String(interval)}
+          onValueChange={(value) => setIntervalSeconds(Number(value))}
+        >
+          <SelectTrigger size="sm" aria-label="同步间隔">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {[5, 10, 30, 60].map((seconds) => (
+              <SelectItem key={seconds} value={String(seconds)}>
+                {seconds} 秒
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        {isWindow && (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭用量统计"
+            title="关闭"
+            className="ml-1 inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground"
           >
-            {syncing ? "同步中…" : "立即同步"}
-          </Button>
-          <Select
-            value={String(interval)}
-            onValueChange={(value) => setIntervalSeconds(Number(value))}
-          >
-            <SelectTrigger size="sm" aria-label="同步间隔">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {[5, 10, 30, 60].map((seconds) => (
-                <SelectItem key={seconds} value={String(seconds)}>
-                  {seconds} 秒
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </header>
+            <HugeiconsIcon icon={Cancel01Icon} size={15} />
+          </button>
+        )}
+      </header>
+      {!isWindow && (
         <DialogDescription className="sr-only">
           按时间、代理、供应商和模型查看本机用量。
         </DialogDescription>
-        <div className="agent-usage-scroll reader-scrollbar">
+      )}
+      <div className="agent-usage-scroll reader-scrollbar">
           <div className="agent-usage-filters">
             <Select
               value={range}
@@ -590,7 +630,6 @@ export function UsageDialog({
                   ["logs", "请求日志", totals?.requests],
                   ["providers", "供应商", data?.providers.length],
                   ["models", "模型", data?.models.length],
-                  ["prices", "定价", undefined],
                 ] as const
               ).map(([id, label, count]) => (
                 <button
@@ -611,18 +650,25 @@ export function UsageDialog({
                       <tr>
                         <th>时间</th>
                         <th>应用</th>
+                        <th>用途</th>
                         <th>供应商</th>
                         <th>模型</th>
                         <th>成本</th>
                         <th>新增输入</th>
                         <th>输出</th>
                         <th>缓存命中</th>
-                        <th>速度</th>
+                        <th>解码速度</th>
                         <th>首字</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {data?.rows.map((row, index) => (
+                      {data?.rows.map((row, index) => {
+                        const tokPerSec = computeDecodeTokensPerSec(
+                          row.output,
+                          row.durationMs,
+                          row.firstTokenMs,
+                        );
+                        return (
                         <tr key={`${row.timestamp}-${index}`}>
                           <td>
                             {row.timestamp
@@ -630,6 +676,7 @@ export function UsageDialog({
                               : "未知"}
                           </td>
                           <td>{sourceNames[row.source] ?? row.source}</td>
+                          <td>{purposeNames[row.purpose ?? "chat"] ?? row.purpose ?? "对话"}</td>
                           <td>{row.provider}</td>
                           <td>{row.model}</td>
                           <td>{money(row.cost)}</td>
@@ -637,9 +684,7 @@ export function UsageDialog({
                           <td>{format(row.output)}</td>
                           <td>{format(row.cacheRead)}</td>
                           <td>
-                            {row.durationMs && row.output >= 200
-                              ? `≈${Math.round((row.output / row.durationMs) * 1000)} tok/s`
-                              : "—"}
+                            {tokPerSec != null ? `≈${tokPerSec} tok/s` : "—"}
                           </td>
                           <td>
                             {row.firstTokenMs != null
@@ -647,7 +692,8 @@ export function UsageDialog({
                               : "—"}
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -698,82 +744,28 @@ export function UsageDialog({
                 </table>
               </div>
             )}
-            {tab === "prices" && (
-              <div className="agent-usage-prices">
-                <p>价格单位为美元 / 100 万 Token，费用为估算值。</p>
-                <div className="agent-usage-price-form">
-                  <Input
-                    placeholder="模型 ID"
-                    value={price.model}
-                    onChange={(event) =>
-                      setPrice({ ...price, model: event.target.value })
-                    }
-                  />
-                  {(
-                    [
-                      ["input", "输入"],
-                      ["output", "输出"],
-                      ["cacheRead", "缓存读取"],
-                      ["cacheWrite", "缓存写入"],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <label key={key}>
-                      {label}
-                      <Input
-                        type="number"
-                        min="0"
-                        step="any"
-                        value={price[key]}
-                        onChange={(event) =>
-                          setPrice({
-                            ...price,
-                            [key]: Number(event.target.value),
-                          })
-                        }
-                      />
-                    </label>
-                  ))}
-                  <Button size="sm" onClick={() => void savePrice()}>
-                    保存
-                  </Button>
-                </div>
-                <div className="agent-usage-table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>模型</th>
-                        <th>输入</th>
-                        <th>输出</th>
-                        <th>缓存读取</th>
-                        <th>缓存写入</th>
-                        <th />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {data?.prices.map((item) => (
-                        <tr key={item.model}>
-                          <td>{item.model}</td>
-                          <td>{item.input}</td>
-                          <td>{item.output}</td>
-                          <td>{item.cacheRead}</td>
-                          <td>{item.cacheWrite}</td>
-                          <td>
-                            <button
-                              type="button"
-                              onClick={() => setPrice(item)}
-                            >
-                              编辑
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
           </section>
         </div>
+    </>
+  );
+
+  if (isWindow) {
+    return (
+      <div className="codev-settings-surface agent-usage-dialog is-window">
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(value) => {
+        if (!value) onClose();
+      }}
+    >
+      <DialogContent className="codev-settings-surface agent-usage-dialog sm:max-w-none">
+        {content}
       </DialogContent>
     </Dialog>
   );

@@ -8,13 +8,14 @@ import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { confirmDialog } from "@/lib/confirmDialog";
 import { getLaunchDir } from "@/lib/launchDir";
-import { IS_WINDOWS, USE_CUSTOM_WINDOW_CONTROLS } from "@/lib/platform";
+import { USE_CUSTOM_WINDOW_CONTROLS } from "@/lib/platform";
 import {
   composeExplorerPathDropTargets,
   createAgentComposerPathDropTarget,
   subscribeDesktopWindowFocus,
   useAgentReminderPreferences,
   useAgentStore,
+  useDesktopBotFloatLifecycle,
   useTaskbarUnreadBadge,
 } from "@/modules/agent";
 import { CommandPalette } from "@/modules/command-palette";
@@ -49,7 +50,7 @@ import { ThemeProvider, useThemeFileEditing } from "@/modules/theme";
 import { useUpdaterScheduler } from "@/modules/updater";
 import { VcsModal } from "@/modules/vcs";
 import { useWorkspaceEnvStore } from "@/modules/workspace";
-import { agentClient, isBusy } from "@/shared/host-rpc";
+import { agentClient, isBusy, HOST_OPS } from "@/shared/host-rpc";
 import { codevInstallStamp } from "@/shared/ipc";
 import { useOverlayLock } from "@/shared/overlay-lock";
 import { onAction } from "@tauri-apps/plugin-notification";
@@ -84,6 +85,7 @@ import {
   needsFirstLayout,
   shouldShowWelcome,
 } from "./lib/firstWorkspaceLayout";
+import { resolveSidePanels } from "./lib/sidePanelLayout";
 import { showMainWindow } from "./lib/hideToTray";
 import {
   isEditableDocumentTab,
@@ -123,7 +125,7 @@ export default function App() {
   useEffect(() => {
     if (!prefsHydrated || !agentConnected) return;
     void agentClient
-      .request("host.policy.set", { gitUiEnabled })
+      .request(HOST_OPS.hostPolicySet, { gitUiEnabled })
       .catch(() => undefined);
   }, [prefsHydrated, agentConnected, gitUiEnabled]);
 
@@ -425,6 +427,15 @@ export default function App() {
     addRoot,
   });
 
+  useDesktopBotFloatLifecycle({
+    onOpenFile: editorTabs.handleOpenFile,
+    onFocusAgentDock: () => {
+      if (dock.agentPluginEnabled) {
+        dock.selectDockTab("agent");
+      }
+    },
+  });
+
   const closeGuards = useTabCloseGuards({
     tabs,
     activeId,
@@ -634,6 +645,30 @@ export default function App() {
     />
   );
 
+  const sidePanels = resolveSidePanels(
+    dock.dockSide,
+    {
+      panel: sidebarPanel,
+      toggle: {
+        kind: "workspace",
+        onToggle: toggleSidebar,
+      },
+    },
+    {
+      panel: dockPanel,
+      toggle: {
+        kind: "dock",
+        collapsed: dock.terminalPanelCollapsed,
+        onToggle: () => {
+          if (terminalTabs.length === 0) editorTabs.openNewTab();
+          else if (dock.terminalPanelCollapsed) {
+            dock.expandTerminalPanel();
+          } else dock.terminalPanelRef.current?.collapse();
+        },
+      },
+    },
+  );
+
   return (
     <ThemeProvider>
       {showWelcome && (
@@ -645,16 +680,10 @@ export default function App() {
 
           {!zenMode && (
             <Header
-              onToggleSidebar={toggleSidebar}
-              dockNotepad={notepadEnabled && !IS_WINDOWS && editorTabs.hasActiveWebTab}
+              leftPanelToggle={sidePanels.left.toggle}
+              rightPanelToggle={sidePanels.right.toggle}
+              dockNotepad={notepadEnabled}
               onOpenSettings={() => void openSettingsWindow()}
-              terminalPanelCollapsed={dock.terminalPanelCollapsed}
-              onToggleTerminalPanel={() => {
-                if (terminalTabs.length === 0) editorTabs.openNewTab();
-                else if (dock.terminalPanelCollapsed) {
-                  dock.expandTerminalPanel();
-                } else dock.terminalPanelRef.current?.collapse();
-              }}
               searchTarget={searchTarget}
               searchRef={searchInlineRef}
               openFileTabs={editorTabs.fileTabs}
@@ -682,23 +711,11 @@ export default function App() {
                 dock.persistTerminalWidth(terminalWidth, isUserInteraction);
               }}
             >
-              {dock.dockSide === "left" ? (
-                <>
-                  {dockPanel}
-                  <ResizableHandle withHandle />
-                  {mainPanel}
-                  <ResizableHandle withHandle />
-                  {sidebarPanel}
-                </>
-              ) : (
-                <>
-                  {sidebarPanel}
-                  <ResizableHandle withHandle />
-                  {mainPanel}
-                  <ResizableHandle withHandle />
-                  {dockPanel}
-                </>
-              )}
+              {sidePanels.left.panel}
+              <ResizableHandle withHandle />
+              {mainPanel}
+              <ResizableHandle withHandle />
+              {sidePanels.right.panel}
             </ResizablePanelGroup>
           </main>
 
@@ -752,9 +769,7 @@ export default function App() {
             </Suspense>
           )}
 
-          {notepadEnabled && (
-            <NotepadPopover dockedToHeader={!IS_WINDOWS && editorTabs.hasActiveWebTab} />
-          )}
+          {notepadEnabled && <NotepadPopover />}
           <GlobalTitleTooltip />
           <ImageLightbox />
           <CloseDialogs

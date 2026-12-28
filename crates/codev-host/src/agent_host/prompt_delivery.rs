@@ -18,6 +18,12 @@ fn echo(item: &Value, id: String, steering: bool) -> Message {
         created_at: now_ms(),
         raw_kind: if steering { "pending_steer" } else { "pending_user_echo" }.into(),
         status: if steering { "steering" } else { "completed" }.into(),
+        optimistic_id: item
+            .get("optimisticId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         ..Message::default()
     }
 }
@@ -62,7 +68,7 @@ impl Host {
             } else {
                 (payload.clone(), None)
             };
-            if v.state != "working" || v.queue_paused {
+            if v.state != "working" {
                 if from_queue {
                     item["steer"] = json!(true);
                     v.queue.insert(0, item);
@@ -70,6 +76,7 @@ impl Host {
                 }
                 return;
             }
+            v.queue_paused = false;
             let key = position.and_then(|_| item["id"].as_str().map(str::to_owned)).unwrap_or_else(new_id);
             let mut tracked = item.clone();
             tracked["id"] = json!(key);

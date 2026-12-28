@@ -1,35 +1,19 @@
 import {
-  memo,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Streamdown } from "streamdown";
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { HugeiconsIcon } from "@hugeicons/react";
 import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
-import ArrowTurnBackwardIcon from "@hugeicons/core-free-icons/ArrowTurnBackwardIcon";
 import ArrowUp01Icon from "@hugeicons/core-free-icons/ArrowUp01Icon";
 import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
-import Copy01Icon from "@hugeicons/core-free-icons/Copy01Icon";
-import File01Icon from "@hugeicons/core-free-icons/File01Icon";
-import GitForkIcon from "@hugeicons/core-free-icons/GitForkIcon";
-import Globe02Icon from "@hugeicons/core-free-icons/Globe02Icon";
-import PencilEdit01Icon from "@hugeicons/core-free-icons/PencilEdit01Icon";
-import StopIcon from "@hugeicons/core-free-icons/StopIcon";
-import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
-import VolumeHighIcon from "@hugeicons/core-free-icons/VolumeHighIcon";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -38,68 +22,50 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import {
   Dialog,
   DialogContent,
   DialogTitle,
   DialogDescription,
 } from "@/components/ui/dialog";
-import { MarkdownLink } from "@/modules/markdown";
-import { MarkdownTable } from "@/modules/markdown";
-import { ZoomableImage } from "@/modules/reader";
-import {
-  base64ImageSrc,
-  createThumbnailBase64,
-  splitUserAttachmentText,
-} from "./attachments";
-import {
-  speakVoice,
-  stopVoiceOutput,
-  useVoiceOutput,
-  useVoiceScopeConfig,
-} from "@/modules/voice";
-import { splitInlineThinking } from "./inlineThinking";
 import { usePreferencesStore } from "@/modules/settings";
-import type { VcsTurnDiffSummary } from "@/shared/host-rpc";
+import { useVoiceConfig } from "@/modules/voice";
+import { HOST_OPS, type VcsTurnDiffSummary } from "@/shared/host-rpc";
+import { writeClipboardText } from "@/shared/ui-primitives";
+import { useT } from "@/lib/i18n";
 import {
-  EditDiffView,
-  PlanCard,
+  evictThumbCaches,
+  fetchSessionImagePayload,
+  formatTurnNavTime,
+  Message,
+} from "./AgentTranscriptMessage";
+import { TurnProcessView } from "./AgentTurnProcess";
+import { splitUserAttachmentText } from "./attachments";
+import {
   PlanProgressStrip,
   StructuredRequestCard,
   TurnFileChangesBar,
 } from "./PlanAndRequest";
 import {
-  collectTurnFileChanges,
-  compactToolTitlePaths,
-  describeToolCall,
-} from "./toolFormat";
-import {
-  buildTranscriptBlocks,
-  type TurnProcessBlock,
-  type TurnStep,
-} from "./turnTimeline";
-import { onHostEvent } from "@/shared/host-rpc";
+  formatSpecialNoticePreview,
+  splitReferences,
+} from "./sessionReferences";
+import { collectTurnFileChanges } from "./toolFormat";
+import { buildTranscriptBlocks } from "./turnTimeline";
 import { useAgentStore } from "./store";
-import { SessionReferences } from "./SessionReferenceChips";
-import { splitReferences } from "./sessionReferences";
 import {
   isBusy,
   isChatWorkspace,
-  isPiHarness,
   statusLabel,
   type AgentImage,
-  type AgentMessage,
   type SessionView,
 } from "./types";
 
-const markdownComponents = {
-  a: MarkdownLink,
-  img: ZoomableImage,
-  table: MarkdownTable,
-};
-const STREAMDOWN_CONTROLS = {
-  code: { copy: true, download: false },
-  table: false,
-} as const;
+export { formatTurnNavTime, TurnProcessView };
 
 type ScrollMemoryEntry = {
   id: string;
@@ -109,10 +75,6 @@ type ScrollMemoryEntry = {
 
 const MAX_SCROLL_MEMORY = 40;
 const scrollMemory = new Map<string, ScrollMemoryEntry>();
-const MAX_CACHED_IMAGE_THUMBS = 120;
-const sessionThumbCache = new Map<string, string>();
-const sessionThumbInflight = new Map<string, Promise<string | null>>();
-
 function rememberScrollEntry(
   sessionId: string,
   entry: ScrollMemoryEntry,
@@ -126,852 +88,15 @@ function rememberScrollEntry(
 }
 
 export function evictTranscriptSessionCaches(sessionIds: string[]): void {
-  for (const sessionId of sessionIds) {
-    scrollMemory.delete(sessionId);
-    const prefix = `${sessionId}:`;
-    for (const key of sessionThumbCache.keys()) {
-      if (key.startsWith(prefix)) sessionThumbCache.delete(key);
-    }
-    for (const key of sessionThumbInflight.keys()) {
-      if (key.startsWith(prefix)) sessionThumbInflight.delete(key);
-    }
+  if (!sessionIds.length) return;
+  for (const id of sessionIds) {
+    scrollMemory.delete(id);
   }
+  evictThumbCaches(sessionIds);
 }
 
-onHostEvent("views.evicted", ({ sessionIds }) => {
-  evictTranscriptSessionCaches(sessionIds);
-});
-
-function rememberThumbCache(key: string, src: string): void {
-  if (sessionThumbCache.size >= MAX_CACHED_IMAGE_THUMBS) {
-    const oldest = sessionThumbCache.keys().next().value;
-    if (oldest) sessionThumbCache.delete(oldest);
-  }
-  sessionThumbCache.set(key, src);
-}
-
-async function fetchSessionImagePayload(
-  sessionId: string,
-  uri: string,
-): Promise<{ data: string; mimeType: string } | null> {
-  try {
-    const res = await useAgentStore
-      .getState()
-      .command<{ data?: string; mimeType?: string }>(
-        "session.image.read",
-        { uri },
-        sessionId,
-      );
-    if (!res?.data) return null;
-    return { data: res.data, mimeType: res.mimeType || "image/png" };
-  } catch {
-    return null;
-  }
-}
-
-async function resolveSessionThumbSrc(
-  sessionId: string,
-  uri: string,
-  fallbackMime: string,
-): Promise<string | null> {
-  const key = `${sessionId}:${uri}`;
-  const cached = sessionThumbCache.get(key);
-  if (cached) return cached;
-  let pending = sessionThumbInflight.get(key);
-  if (!pending) {
-    pending = (async () => {
-      const full = await fetchSessionImagePayload(sessionId, uri);
-      if (!full) return null;
-      let thumbPayload = full.data;
-      if (full.data.length > 160 * 1024 && typeof atob === "function") {
-        try {
-          const decoded = atob(full.data);
-          const bytes = new Uint8Array(decoded.length);
-          for (let i = 0; i < decoded.length; i += 1) {
-            bytes[i] = decoded.charCodeAt(i);
-          }
-          const small = await createThumbnailBase64(bytes, full.mimeType);
-          if (small) thumbPayload = small;
-        } catch {
-          // keep full data URL fallback if thumbnail conversion fails
-        }
-      }
-      const src = base64ImageSrc(thumbPayload, full.mimeType || fallbackMime);
-      rememberThumbCache(key, src);
-      return src;
-    })().finally(() => {
-      sessionThumbInflight.delete(key);
-    });
-    sessionThumbInflight.set(key, pending);
-  }
-  return pending;
-}
-
-function AgentMessageThumbnail({
-  image,
-  sessionId,
-  messageId,
-}: {
-  image: AgentImage;
-  sessionId?: string;
-  messageId: string;
-}) {
-  const inlinePayload = image.thumbnailData || image.data;
-  const inlineSrc = inlinePayload
-    ? base64ImageSrc(inlinePayload, image.mimeType)
-    : "";
-  const cacheKey = sessionId && image.uri ? `${sessionId}:${image.uri}` : "";
-  const cachedSrc = cacheKey ? (sessionThumbCache.get(cacheKey) ?? null) : null;
-  const [loadedSrc, setLoadedSrc] = useState<string | null>(cachedSrc);
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    setFailed(false);
-    if (inlineSrc || !image.uri || image.unavailable || !sessionId) {
-      setLoadedSrc(cachedSrc);
-      return;
-    }
-    if (cachedSrc) {
-      setLoadedSrc(cachedSrc);
-      return;
-    }
-    let cancelled = false;
-    void resolveSessionThumbSrc(sessionId, image.uri, image.mimeType).then(
-      (src) => {
-        if (cancelled) return;
-        if (src) setLoadedSrc(src);
-        else setFailed(true);
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    inlineSrc,
-    cachedSrc,
-    image.uri,
-    image.mimeType,
-    image.unavailable,
-    sessionId,
-  ]);
-
-  const displaySrc = inlineSrc || loadedSrc;
-  const canUpgradeFromUri = Boolean(
-    sessionId && image.uri && !image.unavailable,
-  );
-  const canUpgradeInline = Boolean(
-    image.data && image.thumbnailData && image.data !== image.thumbnailData,
-  );
-
-  if (displaySrc) {
-    return (
-      <ZoomableImage
-        src={displaySrc}
-        resolveFullSrc={
-          canUpgradeFromUri
-            ? async () => {
-                const full = await fetchSessionImagePayload(
-                  sessionId!,
-                  image.uri!,
-                );
-                return full
-                  ? base64ImageSrc(full.data, full.mimeType)
-                  : undefined;
-              }
-            : canUpgradeInline
-              ? async () => base64ImageSrc(image.data, image.mimeType)
-              : undefined
-        }
-        alt="消息附件"
-        loading="lazy"
-      />
-    );
-  }
-  if (!image.unavailable && image.uri && sessionId && !failed) {
-    return <span key={`${messageId}:loading-image`}>加载图片…</span>;
-  }
-  return <span key={`${messageId}:native-image`}>原生历史中的图片</span>;
-}
-
-function formatClockTime(ts?: number): string {
-  if (!ts || ts <= 0) return "";
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return "";
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-}
-
-export function formatTurnNavTime(ts?: number, nowTs = Date.now()): string {
-  const hhmm = formatClockTime(ts);
-  if (!hhmm || !ts) return "";
-  const d = new Date(ts);
-  const now = new Date(nowTs);
-  if (
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate()
-  ) {
-    return hhmm;
-  }
-  const mmdd = `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  if (d.getFullYear() === now.getFullYear()) return `${mmdd} ${hhmm}`;
-  return `${d.getFullYear()}-${mmdd} ${hhmm}`;
-}
-
-const Message = memo(function Message({
-  message,
-  sessionId,
-  sessionBusy,
-  canFork,
-  canEdit,
-  voicePlaybackEnabled,
-  hideThinking,
-  recoveredAfterFailure,
-  onFork,
-  onEditToComposer,
-  onOpenDiff,
-}: {
-  message: AgentMessage;
-  sessionId?: string;
-  sessionBusy?: boolean;
-  canFork?: boolean;
-  canEdit?: boolean;
-  voicePlaybackEnabled?: boolean;
-  hideThinking?: boolean;
-  recoveredAfterFailure?: boolean;
-  onFork?: (entryId: string) => void;
-  onEditToComposer?: (text: string) => void;
-  onOpenDiff?: (path: string, diff: string) => void;
-}) {
-  const voice = useVoiceOutput();
-  const [speakingThis, setSpeakingThis] = useState(false);
-  const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    if (voice.status !== "playing" && speakingThis) {
-      setSpeakingThis(false);
-    }
-  }, [voice.status, speakingThis]);
-
-  useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1600);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
-
-  if (message.kind === "toolCall" || message.kind === "toolResult") {
-    const desc = describeToolCall(message);
-    const failed =
-      !desc.isGrepEmpty &&
-      (message.isError ||
-        message.status === "error" ||
-        message.status === "failed");
-    const runningTool =
-      message.status === "running" ||
-      message.status === "in_progress" ||
-      message.status === "pending";
-    const statusText = desc.isGrepEmpty
-      ? "无匹配"
-      : runningTool
-        ? "执行中"
-        : failed
-          ? "执行失败"
-          : "已完成";
-    const toneClass = desc.isGrepEmpty
-      ? "is-neutral"
-      : failed
-        ? "is-error"
-        : runningTool
-          ? "is-running"
-          : "is-done";
-    const summaryTarget =
-      desc.category === "command" && desc.commandText
-        ? `${desc.badge} · ${desc.commandText}`
-        : desc.target
-          ? `${desc.badge} · ${desc.target}`
-          : compactToolTitlePaths(desc.title);
-    const fullTargetTitle =
-      desc.paths[0] ??
-      (message.toolName && message.toolName !== summaryTarget
-        ? message.toolName
-        : undefined);
-    const tailLines =
-      desc.category === "command" && message.text
-        ? message.text.trimEnd().split(/\r?\n/u).slice(-14).join("\n")
-        : message.text;
-
-    return (
-      <details
-        data-agent-message-id={message.id}
-        className={`agent-step-row ${toneClass}`}
-      >
-        <summary className="agent-step-summary" title={fullTargetTitle}>
-          <HugeiconsIcon
-            icon={File01Icon}
-            size={13}
-            className="agent-step-icon"
-          />
-          <span className="agent-step-status">{statusText}</span>
-          <span aria-hidden="true">·</span>
-          <span className="agent-step-target">{summaryTarget}</span>
-          {recoveredAfterFailure && (
-            <span
-              className="agent-tool-recovered"
-              title="先前的同类步骤失败后，在此步骤恢复"
-            >
-              已恢复
-            </span>
-          )}
-        </summary>
-        <div className="agent-step-body reader-scrollbar max-h-80 overflow-auto">
-          {desc.commandText && (
-            <pre className="agent-cmd-line">$ {desc.commandText}</pre>
-          )}
-          {desc.diff && (
-            <EditDiffView
-              diff={desc.diff}
-              path={desc.paths[0]}
-              onOpenDiff={onOpenDiff}
-            />
-          )}
-          {tailLines && !desc.diff && <pre>{tailLines}</pre>}
-          {(message.arguments != null || (desc.diff && message.text)) && (
-            <details className="mt-1 text-[10px] text-muted-foreground">
-              <summary className="cursor-pointer select-none">
-                查看原始参数与输出
-              </summary>
-              {message.arguments != null && (
-                <pre className="mt-1">
-                  {typeof message.arguments === "string"
-                    ? message.arguments
-                    : JSON.stringify(message.arguments, null, 2)}
-                </pre>
-              )}
-              {message.text && <pre>{message.text}</pre>}
-            </details>
-          )}
-        </div>
-      </details>
-    );
-  }
-  if (message.kind === "plan") {
-    return <PlanCard raw={message.text} />;
-  }
-  if (message.kind === "notice") {
-    return (
-      <details className="agent-notice">
-        <summary>{message.text}</summary>
-      </details>
-    );
-  }
-  const user = message.role === "user";
-  const referenced = user ? splitReferences(message.text) : null;
-  const userParsed = referenced ? splitUserAttachmentText(referenced.text) : null;
-  const resolved = user
-    ? { thinking: message.thinking, text: userParsed?.body ?? message.text }
-    : splitInlineThinking(message.text, message.thinking, message.streaming);
-  const clock = formatClockTime(message.createdAt);
-  const activelyStreaming = !user && message.streaming && Boolean(sessionBusy);
-  const isPlaying = speakingThis && voice.status === "playing";
-  const imageList = !!message.images?.length && (
-    <div className="agent-message-images">
-      {message.images.map((image, idx) => (
-        <AgentMessageThumbnail
-          key={
-            image.id ??
-            image.uri ??
-            `${image.mimeType}:${(image.thumbnailData || image.data || String(idx)).slice(-32)}`
-          }
-          image={image}
-          sessionId={sessionId}
-          messageId={message.id}
-        />
-      ))}
-    </div>
-  );
-  return (
-    <article
-      className={`agent-message ${user ? "agent-user" : "agent-assistant"} ${message.status === "error" ? "agent-message-error" : ""}`}
-    >
-      {!hideThinking && resolved.thinking && (
-        <details className="agent-thinking">
-          <summary>{message.streaming ? "正在思考…" : "思考过程"}</summary>
-          <div>
-            <Streamdown
-              isAnimating={message.streaming}
-              controls={STREAMDOWN_CONTROLS}
-              components={markdownComponents}
-            >
-              {resolved.thinking}
-            </Streamdown>
-          </div>
-        </details>
-      )}
-      {user && imageList}
-      {!!referenced?.refs.length && <SessionReferences items={referenced.refs} />}
-      {resolved.text && (
-        <div className={user ? "agent-user-bubble" : "agent-markdown"}>
-          {user ? (
-            resolved.text
-          ) : (
-            <Streamdown
-              isAnimating={message.streaming}
-              controls={STREAMDOWN_CONTROLS}
-              components={markdownComponents}
-            >
-              {resolved.text}
-            </Streamdown>
-          )}
-        </div>
-      )}
-      {(!!userParsed?.attachments.length || !!referenced?.browser) && (
-        <div className="agent-file-chips mt-1 justify-end">
-          {referenced?.browser && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="agent-draft-file-chip cursor-default">
-                  <HugeiconsIcon
-                    icon={Globe02Icon}
-                    size={12}
-                    className="shrink-0 text-teal-500"
-                  />
-                  <span className="agent-file-chip-kind">浏览器</span>
-                  <span>已授权本轮操作</span>
-                </span>
-              </TooltipTrigger>
-              <TooltipContent
-                side="bottom"
-                align="end"
-                className="block max-w-md whitespace-pre-wrap break-words text-left leading-relaxed"
-              >
-                <div className="mb-1.5 font-medium">已随本轮注入浏览器协作指引</div>
-                <div className="text-[11px] opacity-85">{referenced.browser}</div>
-              </TooltipContent>
-            </Tooltip>
-          )}
-          {userParsed?.attachments.map((att) => (
-            <span
-              key={att.path}
-              title={att.path}
-              className="agent-draft-file-chip"
-            >
-              <span className="agent-file-chip-kind">
-                {att.kind === "dir" ? "目录" : "文件"}
-              </span>
-              <span className="max-w-48 truncate">{att.name}</span>
-            </span>
-          ))}
-        </div>
-      )}
-      {user && message.rawKind === "pending_steer" && (
-        <span className="text-[11px] text-muted-foreground">
-          {message.status === "queued" ? "已插队 · 等待接收" : "插队中…"}
-        </span>
-      )}
-      {!user && imageList}
-      {!activelyStreaming && (resolved.text || clock) && (
-        <div className="agent-message-actions">
-          {clock && <span className="agent-msg-time">{clock}</span>}
-          {resolved.text && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              title={copied ? "已复制" : "复制消息"}
-              aria-label={copied ? "已复制" : "复制消息"}
-              onClick={() => {
-                const copyOp = writeText(resolved.text).catch(() =>
-                  navigator.clipboard?.writeText(resolved.text),
-                );
-                void copyOp
-                  .then(() => {
-                    setCopied(true);
-                  })
-                  .catch((error) => useAgentStore.getState().report(error));
-              }}
-            >
-              <HugeiconsIcon
-                icon={copied ? Tick02Icon : Copy01Icon}
-                size={13}
-                className={copied ? "text-emerald-500" : undefined}
-              />
-            </Button>
-          )}
-          {!user && voicePlaybackEnabled && resolved.text && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              title={isPlaying ? "停止朗读" : "朗读消息"}
-              aria-label={isPlaying ? "停止朗读" : "朗读消息"}
-              onClick={() => {
-                if (isPlaying) {
-                  stopVoiceOutput();
-                  setSpeakingThis(false);
-                } else {
-                  setSpeakingThis(true);
-                  void speakVoice(resolved.text);
-                }
-              }}
-            >
-              <HugeiconsIcon
-                icon={isPlaying ? StopIcon : VolumeHighIcon}
-                size={13}
-              />
-            </Button>
-          )}
-          {user &&
-            canEdit &&
-            (resolved.text || message.images?.length) &&
-            onEditToComposer && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                title="撤回上一条消息并放入输入框重新编辑"
-                aria-label="编辑上一条消息"
-                onClick={() => onEditToComposer(resolved.text)}
-              >
-                <HugeiconsIcon icon={ArrowTurnBackwardIcon} size={13} />
-              </Button>
-            )}
-          {canFork &&
-            message.sourceEventId &&
-            onFork &&
-            (() => {
-              const entryId = message.sourceEventId;
-              return (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  title="从此消息分叉为新会话"
-                  aria-label="从此消息分叉为新会话"
-                  onClick={() => onFork(entryId)}
-                >
-                  <HugeiconsIcon icon={GitForkIcon} size={13} />
-                </Button>
-              );
-            })()}
-        </div>
-      )}
-    </article>
-  );
-});
-
-function formatElapsed(milliseconds: number) {
-  const total = Math.max(0, Math.floor(milliseconds / 1000));
-  const minutes = Math.floor(total / 60);
-  return minutes ? `${minutes}分${total % 60}秒` : `${total}秒`;
-}
-
-function renderTurnStep(
-  step: TurnStep,
-  sessionId: string,
-  onOpenDiff?: (path: string, diff: string) => void,
-) {
-  if (step.kind === "thinking") {
-    const preview = step.text.replace(/\s+/gu, " ").trim();
-    const short = preview.length > 140 ? `${preview.slice(0, 140)}…` : preview;
-    return (
-      <details key={step.id} className="agent-step-row">
-        <summary className="agent-step-summary">
-          <HugeiconsIcon
-            icon={PencilEdit01Icon}
-            size={13}
-            className="agent-step-icon"
-          />
-          <span className="agent-step-status">
-            {step.streaming ? "思考中" : "已思考"}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span className="agent-step-target">{short || "等待思考内容"}</span>
-        </summary>
-        <div className="agent-step-body agent-markdown">
-          <Streamdown
-            isAnimating={step.streaming}
-            controls={STREAMDOWN_CONTROLS}
-            components={markdownComponents}
-          >
-            {step.text}
-          </Streamdown>
-        </div>
-      </details>
-    );
-  }
-  if (step.kind === "narrative") {
-    return (
-      <div
-        key={step.id}
-        data-agent-message-id={step.message.id}
-        className="agent-step-narrative agent-markdown"
-      >
-        <Streamdown
-          isAnimating={step.message.streaming}
-          controls={STREAMDOWN_CONTROLS}
-          components={markdownComponents}
-        >
-          {step.text}
-        </Streamdown>
-      </div>
-    );
-  }
-  if (step.kind === "plan") {
-    return (
-      <div key={step.id} data-agent-message-id={step.message.id}>
-        <PlanCard raw={step.message.text} />
-      </div>
-    );
-  }
-  if (step.kind === "notice") {
-    return (
-      <div key={step.id} data-agent-message-id={step.message.id}>
-        <Message message={step.message} sessionId={sessionId} />
-      </div>
-    );
-  }
-  if (step.kind === "explore") {
-    if (step.messages.length === 1) {
-      return (
-        <Message
-          key={step.messages[0].id}
-          message={step.messages[0]}
-          sessionId={sessionId}
-          onOpenDiff={onOpenDiff}
-        />
-      );
-    }
-    const sampleTargets = step.messages
-      .map((m) => describeToolCall(m).target)
-      .filter(Boolean);
-    const uniqueTargets = [...new Set(sampleTargets)];
-    const preview =
-      uniqueTargets.length > 0
-        ? uniqueTargets.slice(0, 2).join("、") +
-          (uniqueTargets.length > 2 ? " 等" : "")
-        : `${step.messages.length} 个文件或检索`;
-    const allRunning = step.messages.some(
-      (m) =>
-        m.status === "running" ||
-        m.status === "in_progress" ||
-        m.status === "pending",
-    );
-    return (
-      <details key={step.id} className="agent-step-row agent-explore-sub">
-        <summary className="agent-step-summary">
-          <HugeiconsIcon
-            icon={File01Icon}
-            size={13}
-            className="agent-step-icon"
-          />
-          <span className="agent-step-status">
-            {allRunning ? "正在探索" : "已探索"}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span className="agent-step-target">
-            {step.messages.length} 项 · {preview}
-          </span>
-        </summary>
-        <div className="agent-explore-sublist">
-          {step.messages.map((m) => (
-            <Message
-              key={m.id}
-              message={m}
-              sessionId={sessionId}
-              onOpenDiff={onOpenDiff}
-            />
-          ))}
-        </div>
-      </details>
-    );
-  }
-  return (
-    <Message
-      key={step.id}
-      message={step.message}
-      sessionId={sessionId}
-      recoveredAfterFailure={step.recoveredAfterFailure}
-      onOpenDiff={onOpenDiff}
-    />
-  );
-}
-
-export function TurnProcessView({
-  block,
-  sessionId,
-  now,
-  searchQuery,
-  onOpenDiff,
-}: {
-  block: TurnProcessBlock;
-  sessionId: string;
-  now: number;
-  searchQuery?: string;
-  onOpenDiff?: (
-    path: string,
-    diff: string,
-    options?: { activate?: boolean },
-  ) => void;
-}) {
-  const [open, setOpen] = useState(false);
-
-  const searchMatched = useMemo(() => {
-    const q = searchQuery?.trim().toLowerCase();
-    if (!q) return false;
-    return block.rawMessages.some((m) => {
-      const argsText =
-        m.arguments == null
-          ? ""
-          : typeof m.arguments === "string"
-            ? m.arguments
-            : JSON.stringify(m.arguments);
-      return `${m.text} ${m.thinking} ${m.toolName} ${argsText}`
-        .toLowerCase()
-        .includes(q);
-    });
-  }, [block.rawMessages, searchQuery]);
-
-  useEffect(() => {
-    if (searchMatched) setOpen(true);
-  }, [searchMatched]);
-
-  const elapsedMs = !block.startedAt
-    ? 0
-    : block.running
-      ? Math.max(0, now - block.startedAt)
-      : block.finishedAt && block.finishedAt > block.startedAt
-        ? block.finishedAt - block.startedAt
-        : 0;
-  const elapsed = !block.startedAt
-    ? ""
-    : block.running
-      ? `用时 ${formatElapsed(elapsedMs)}`
-      : elapsedMs >= 1000
-        ? `用时 ${formatElapsed(elapsedMs)}`
-        : block.finishedAt && block.finishedAt > block.startedAt
-          ? "用时 <1秒"
-          : "";
-
-  const tickerWindow = useRef<HTMLDivElement>(null);
-  const tickerFollowing = useRef(true);
-  const visibleTicker = block.tickerItems;
-  useLayoutEffect(() => {
-    const node = tickerWindow.current;
-    if (!node || !block.running || open || !tickerFollowing.current) return;
-    node.scrollTop = node.scrollHeight;
-  }, [block.running, open, visibleTicker]);
-  const stepSummary =
-    block.stepCount > 0
-      ? `${block.stepCount} 个步骤${block.toolCount > 0 ? ` · ${block.toolCount} 次工具调用` : ""}`
-      : block.running
-        ? ""
-        : "思考过程";
-  const metaText = [stepSummary, elapsed].filter(Boolean).join(" · ");
-
-  return (
-    <div className={`agent-turn-process ${block.running ? "is-live" : ""}`}>
-      <details
-        className="agent-process"
-        open={open}
-        onToggle={(event) => setOpen(event.currentTarget.open)}
-      >
-        <summary
-          className="agent-turn-summary"
-          title={
-            !block.running && block.summaryText ? block.summaryText : undefined
-          }
-        >
-          <span className="agent-turn-chevron" aria-hidden="true">
-            ▸
-          </span>
-          {block.running && <span className="agent-state-dot is-working" />}
-          <span
-            className={`agent-process-title ${block.running ? "is-live" : ""}`}
-          >
-            {block.statusTitle}
-          </span>
-          {metaText && <span className="agent-process-meta">{metaText}</span>}
-        </summary>
-
-        {open && (
-          <div className="agent-turn-timeline">
-            {block.steps.length ? (
-              block.steps.map((step) =>
-                renderTurnStep(step, sessionId, onOpenDiff),
-              )
-            ) : (
-              <div className="agent-step-narrative">等待首条步骤返回…</div>
-            )}
-          </div>
-        )}
-      </details>
-
-      {block.running && !open && visibleTicker.length > 0 && (
-        <div className="agent-ticker-shell">
-          <div
-            ref={tickerWindow}
-            className="agent-ticker-window reader-scrollbar"
-            role="log"
-            aria-label="当前执行步骤"
-            onWheel={(event) => {
-              if (event.deltaY < 0) tickerFollowing.current = false;
-              const node = event.currentTarget;
-              if (node.scrollHeight > node.clientHeight) {
-                event.stopPropagation();
-              }
-            }}
-            onScroll={(event) => {
-              const node = event.currentTarget;
-              tickerFollowing.current =
-                node.scrollHeight - node.clientHeight - node.scrollTop < 12;
-            }}
-          >
-            {visibleTicker.map((item, idx) => {
-              const isCurrent = idx === visibleTicker.length - 1;
-              const statusWord =
-                item.status === "running"
-                  ? item.verb === "思考"
-                    ? "思考中"
-                    : "执行中"
-                  : item.status === "error"
-                    ? "执行失败"
-                    : item.verb === "思考"
-                      ? "已思考"
-                      : "已完成";
-              return (
-                <div
-                  key={item.id}
-                  className={`agent-ticker-row is-${item.status} ${isCurrent ? "is-current" : "is-past"}`}
-                >
-                  <HugeiconsIcon
-                    icon={item.verb === "思考" ? PencilEdit01Icon : File01Icon}
-                    size={12}
-                    className="agent-step-icon"
-                  />
-                  <span className="agent-ticker-status">{statusWord}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="agent-ticker-text">
-                    {item.verb === "思考" || item.verb === "说明"
-                      ? item.text
-                      : `${item.verb} · ${item.text}`}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-          {block.tickerItems.length > 3 && (
-            <button
-              type="button"
-              className="agent-ticker-expand"
-              onClick={() => setOpen(true)}
-            >
-              展开全部 {block.tickerItems.length} 步
-            </button>
-          )}
-        </div>
-      )}
-
-    </div>
-  );
+export function sendKeyOf(message: { id: string; optimisticId?: string }): string {
+  return message.optimisticId || message.id;
 }
 
 export function AgentTranscript({
@@ -981,6 +106,9 @@ export function AgentTranscript({
   onFork,
   searchOpen,
   onCloseSearch,
+  compact = false,
+  footer,
+  emptyHint,
 }: {
   session: SessionView;
   onOpenFile?: (path: string) => void;
@@ -992,7 +120,11 @@ export function AgentTranscript({
   onFork?: (entryId: string) => void;
   searchOpen: boolean;
   onCloseSearch: () => void;
+  compact?: boolean;
+  footer?: ReactNode;
+  emptyHint?: string;
 }) {
+  const t = useT();
   const scroll = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const sendRevision = useAgentStore((s) => s.sendRevisions[session.id] ?? 0);
@@ -1033,6 +165,12 @@ export function AgentTranscript({
   const sessionWorkspace = useAgentStore((s) =>
     s.workspaces.find((w) => w.id === session.workspaceId),
   );
+  const parentTitle = useAgentStore((s) => {
+    const pid = session.subagent?.originParentSessionId;
+    if (!pid) return "";
+    const parent = s.sessions[pid];
+    return parent?.subagent?.agentName || parent?.title || pid.slice(-6);
+  });
   const chatMode = isChatWorkspace(sessionWorkspace);
   const gitUiEnabled = usePreferencesStore((s) => s.gitUiEnabled) && !chatMode;
   const cwd = sessionWorkspace?.cwd ?? "";
@@ -1104,7 +242,9 @@ export function AgentTranscript({
       const block = blocks[index];
       return block?.kind === "process"
         ? block.id
-        : (block?.message.id ?? index);
+        : block
+          ? sendKeyOf(block.message)
+          : index;
     },
   });
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (
@@ -1126,7 +266,7 @@ export function AgentTranscript({
     void useAgentStore
       .getState()
       .command<{ content: string }>(
-        "session.file.read",
+        HOST_OPS.sessionFileRead,
         { path, limit: 2000 },
         session.id,
       )
@@ -1236,9 +376,11 @@ export function AgentTranscript({
       behavior: "smooth",
     });
   };
-  const voiceScope = useVoiceScopeConfig();
+  const voiceConfig = useVoiceConfig();
   const voicePlaybackEnabled = !!(
-    voiceScope?.enabled && voiceScope?.tts?.enabled
+    voiceConfig?.enabled &&
+    voiceConfig?.tts?.enabled &&
+    voiceConfig?.hasKey
   );
   const lastUserMessageId = useMemo(() => {
     for (let i = session.messages.length - 1; i >= 0; i -= 1) {
@@ -1278,21 +420,6 @@ export function AgentTranscript({
           return original ? { ...image, ...original } : null;
         }),
       );
-      if (idx >= 0) {
-        useAgentStore.setState((state) => {
-          const target = state.views[session.id];
-          if (!target) return state;
-          return {
-            views: {
-              ...state.views,
-              [session.id]: {
-                ...target,
-                messages: target.messages.slice(0, idx),
-              },
-            },
-          };
-        });
-      }
       store.setDraft(session.id, {
         text: attachments.body,
         sessionRefs: parsed.refs,
@@ -1323,7 +450,10 @@ export function AgentTranscript({
     !session.readOnly &&
     !mobile &&
     !!session.capabilities.supportsFork &&
-    session.capabilities.supportsPartialFork !== false;
+    session.capabilities.supportsPartialFork !== false &&
+    session.state !== "starting" &&
+    session.state !== "compacting" &&
+    (!running || session.capabilities.supportsLiveFork !== false);
   const matches = useMemo(
     () =>
       query
@@ -1383,12 +513,18 @@ export function AgentTranscript({
     () =>
       session.messages
         .filter((m) => m.role === "user" && m.kind === "message")
-        .map((m, idx) => ({
-          id: m.id,
-          index: idx + 1,
-          label: m.text.replace(/\s+/g, " ").trim() || `提问 ${idx + 1}`,
-          time: formatTurnNavTime(m.createdAt),
-        })),
+        .map((m, idx) => {
+          const parsed = splitReferences(m.text);
+          return {
+            id: m.id,
+            index: idx + 1,
+            label:
+              formatSpecialNoticePreview(parsed) ||
+              parsed.text.replace(/\s+/g, " ").trim() ||
+              `提问 ${idx + 1}`,
+            time: formatTurnNavTime(m.createdAt),
+          };
+        }),
     [session.messages],
   );
   const userTurnsRef = useRef(userTurns);
@@ -1502,7 +638,10 @@ export function AgentTranscript({
     }
   };
   return (
-    <div className="agent-transcript-wrap">
+    <div
+      className="agent-transcript-wrap"
+      data-compact={compact ? "true" : undefined}
+    >
       <PlanProgressStrip messages={session.messages} />
       {searchOpen && (
         <div className="agent-transcript-actions is-searching">
@@ -1685,6 +824,47 @@ export function AgentTranscript({
                 setHasSelection(text.length > 0);
               }}
             >
+              {session.subagent && !session.subagent.promoted && (
+                <div className="mb-2 flex flex-wrap items-center gap-2 rounded-md border border-border/70 bg-muted/40 px-3 py-1.5 text-xs">
+                  <span className="text-muted-foreground">
+                    {t("Subagent of")} · <strong className="text-foreground">{parentTitle}</strong>
+                  </span>
+                  <div className="ml-auto flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      className="h-6 px-2 text-[11px]"
+                      onClick={() => {
+                        void useAgentStore
+                          .getState()
+                          .select(session.subagent!.originParentSessionId)
+                          .catch((err) => useAgentStore.getState().report(err));
+                      }}
+                    >
+                      {t("Back to parent")}
+                    </Button>
+                    {!session.readOnly && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() => {
+                          void useAgentStore
+                            .getState()
+                            .promoteSubagent(session.id)
+                            .catch((err) => useAgentStore.getState().report(err));
+                        }}
+                      >
+                        {session.subagent.adopted
+                          ? t("Detach to top-level")
+                          : t("Promote to top-level")}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
               {session.historyOffset > 0 && (
                 <Button
                   variant="ghost"
@@ -1693,7 +873,7 @@ export function AgentTranscript({
                     void useAgentStore
                       .getState()
                       .command(
-                        "session.history",
+                        HOST_OPS.sessionHistory,
                         { before: session.historyOffset },
                         session.id,
                       )
@@ -1708,19 +888,20 @@ export function AgentTranscript({
                   为保持阅读流畅，较早内容已从实时视图释放；原生历史保留。
                 </p>
               )}
-              {!session.messages.length && !running && (
+              {!session.messages.length && !running && !footer && (
                 <div className="agent-empty">
                   <h3>从一个任务开始</h3>
                   <p>
-                    {session.readOnly
-                      ? "这份原生历史当前以只读方式打开。"
-                      : "在下方输入任务。模型、权限和会话由当前代理管理。"}
+                    {emptyHint ??
+                      (session.readOnly
+                        ? "这份原生历史当前以只读方式打开。"
+                        : "在下方输入任务。模型、权限和会话由当前代理管理。")}
                   </p>
                 </div>
               )}
               {!session.historyAvailable &&
                 session.imported &&
-                !isPiHarness(session.harnessId) &&
+                session.capabilities.providerConfigMode !== "pi" &&
                 !session.readOnly && (
                   <p className="agent-notice">
                     历史展示由代理的会话恢复结果提供。
@@ -1781,7 +962,10 @@ export function AgentTranscript({
                               hideThinking={block.hideThinking}
                               canFork={
                                 canForkMessage &&
-                                block.message.role === "assistant"
+                                block.message.role === "assistant" &&
+                                block.message.status !== "streaming" &&
+                                block.message.status !== "running" &&
+                                block.message.status !== "pending"
                               }
                               canEdit={
                                 !session.readOnly &&
@@ -1794,6 +978,8 @@ export function AgentTranscript({
                               onFork={onFork}
                               onEditToComposer={handleEditToComposer}
                               onOpenDiff={onOpenDiff}
+                              onOpenFile={openPath}
+                              sessionReadOnly={session.readOnly}
                               sessionBusy={turnRunning}
                             />
                           </div>
@@ -1832,6 +1018,7 @@ export function AgentTranscript({
                   {statusLabel(session.state)}
                 </div>
               )}
+              {footer}
             </div>
           </ContextMenuTrigger>
           <ContextMenuContent
@@ -1842,7 +1029,7 @@ export function AgentTranscript({
               onSelect={() => {
                 const text = selectedText.current;
                 if (!text) return;
-                void writeText(text).catch((error) => {
+                void writeClipboardText(text).catch((error) => {
                   toast.error(`复制失败：${String(error)}`);
                 });
               }}
@@ -1852,7 +1039,7 @@ export function AgentTranscript({
           </ContextMenuContent>
         </ContextMenu>
       </section>
-      {userTurns.length >= 4 && (
+      {!compact && userTurns.length >= 4 && (
         <nav
           ref={navRef}
           className="agent-conv-nav"
@@ -1913,9 +1100,11 @@ export function AgentTranscript({
         }}
       >
         <DialogContent className="max-w-3xl">
-          <DialogTitle className="break-all text-xs">{file?.path}</DialogTitle>
-          <DialogDescription>
-            绑定工作区内的只读文件预览，最多显示 2000 行。
+          <DialogTitle data-dialog-drag-handle="" className="break-all text-xs">
+            {file?.path}
+          </DialogTitle>
+          <DialogDescription className="text-[11px]">
+            只读预览（最多 2000 行）
           </DialogDescription>
           <pre className="reader-scrollbar max-h-[65vh] overflow-auto whitespace-pre-wrap text-xs">
             {file?.content}
@@ -1925,3 +1114,4 @@ export function AgentTranscript({
     </div>
   );
 }
+

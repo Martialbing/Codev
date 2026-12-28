@@ -18,7 +18,7 @@ import { normalizeVcsPath, type VcsCommit } from "@/modules/vcs/types";
 import { type OpenVcsDiffInput, VcsPanel } from "@/modules/vcs/VcsPanel";
 import GitBranchIcon from "@hugeicons/core-free-icons/GitBranchIcon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 function folderLabel(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);
@@ -44,10 +44,16 @@ export function VcsModal({
   onSwitchWorkspaceRoot?: (cwd: string) => void;
 }) {
   const snapshots = useVcsStore((s) => s.snapshots);
+  const nonRepoRoots = useVcsStore((s) => s.nonRepoRoots);
 
   const candidates = useMemo(() => {
     const seen = new Set<string>();
-    const list: Array<{ path: string; label: string; branch?: string }> = [];
+    const list: Array<{
+      path: string;
+      label: string;
+      branch?: string;
+      nonRepo?: boolean;
+    }> = [];
     for (const root of workspaceRoots) {
       const key = normalizeVcsPath(root);
       if (!key || seen.has(key)) continue;
@@ -60,6 +66,7 @@ export function VcsModal({
         path: root,
         label: folderLabel(root),
         branch: snap?.branch,
+        nonRepo: !snap && Boolean(nonRepoRoots[key]),
       });
     }
     if (initialRoot) {
@@ -69,60 +76,51 @@ export function VcsModal({
         list.unshift({
           path: initialRoot,
           label: folderLabel(initialRoot),
+          nonRepo: Boolean(nonRepoRoots[key]),
         });
       }
     }
     return list;
-  }, [workspaceRoots, snapshots, initialRoot]);
+  }, [workspaceRoots, snapshots, nonRepoRoots, initialRoot]);
 
   const [selectedRoot, setSelectedRoot] = useState<string | null>(
     initialRoot ?? workspaceRoots[0] ?? null,
   );
+  const wasOpenRef = useRef(false);
 
+  // Only seed selectedRoot when opening the modal (or when caller explicitly opens with a new initialRoot);
+  // never overwrite user's dropdown switch when `candidates`/`snapshots` update in the background.
   useEffect(() => {
-    if (!open) return;
-    if (initialRoot) {
-      setSelectedRoot(initialRoot);
+    if (!open) {
+      wasOpenRef.current = false;
       return;
     }
-    setSelectedRoot((cur) => cur ?? candidates[0]?.path ?? null);
-  }, [open, initialRoot, candidates]);
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+    if (justOpened) {
+      setSelectedRoot(initialRoot ?? workspaceRoots[0] ?? null);
+    }
+  }, [open, initialRoot, workspaceRoots]);
+
+  // If the currently selected folder is removed from workspace, fall back to the first remaining candidate.
+  useEffect(() => {
+    if (!open || candidates.length === 0) return;
+    setSelectedRoot((cur) => {
+      if (cur && candidates.some((item) => item.path === cur)) return cur;
+      return candidates[0]?.path ?? null;
+    });
+  }, [open, candidates]);
 
   const activeRepoRoot = selectedRoot ?? candidates[0]?.path ?? null;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex h-[78vh] max-h-[760px] w-[min(92vw,760px)] max-w-[min(92vw,760px)]! flex-col gap-0 overflow-hidden rounded-xl border border-border/70 bg-card p-0 sm:max-w-[min(92vw,760px)]">
-        <DialogHeader className="flex shrink-0 flex-row items-center gap-2 border-b border-border/60 px-3.5 py-2.5 pr-11">
-          <HugeiconsIcon
-            icon={GitBranchIcon}
-            size={15}
-            className="shrink-0 text-muted-foreground"
-          />
-          <DialogTitle className="text-xs font-semibold">Git 工作台</DialogTitle>
-          <DialogDescription className="sr-only">
+      <DialogContent className="flex h-[min(74vh,660px)] w-[min(92vw,720px)] max-w-[min(92vw,720px)]! flex-col gap-0 overflow-hidden rounded-xl p-0 sm:max-w-[min(92vw,720px)]">
+        <DialogHeader className="sr-only">
+          <DialogTitle>Git 工作台</DialogTitle>
+          <DialogDescription>
             在弹窗中管理多根目录 Git 仓库、更改、历史和分支，不打断左侧文件树。
           </DialogDescription>
-          {candidates.length > 0 && activeRepoRoot && (
-            <div className="ml-2 flex min-w-0 flex-1 items-center">
-              <Select
-                value={activeRepoRoot}
-                onValueChange={(value) => setSelectedRoot(value)}
-              >
-                <SelectTrigger className="h-7 max-w-[320px] text-[11px]">
-                  <SelectValue placeholder="选择工作区目录" />
-                </SelectTrigger>
-                <SelectContent>
-                  {candidates.map((item) => (
-                    <SelectItem key={item.path} value={item.path} className="text-[11px]">
-                      {item.label}
-                      {item.branch ? ` (${item.branch})` : ""}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          )}
         </DialogHeader>
 
         <div className="min-h-0 flex-1 overflow-hidden">
@@ -134,6 +132,46 @@ export function VcsModal({
               key={activeRepoRoot ?? "none"}
               root={activeRepoRoot}
               hideBackButton
+              modalMode
+              headerLeft={
+                <div className="flex min-w-0 items-center gap-2">
+                  <HugeiconsIcon
+                    icon={GitBranchIcon}
+                    size={14}
+                    className="shrink-0 text-muted-foreground"
+                  />
+                  {candidates.length > 0 && activeRepoRoot ? (
+                    <Select
+                      value={activeRepoRoot}
+                      onValueChange={(value) => setSelectedRoot(value)}
+                    >
+                      <SelectTrigger className="h-7 max-w-[280px] text-[11.5px] font-medium">
+                        <SelectValue placeholder="选择工作区目录" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {candidates.map((item) => (
+                          <SelectItem
+                            key={item.path}
+                            value={item.path}
+                            className="text-[11px]"
+                          >
+                            {item.label}
+                            {item.branch
+                              ? ` (${item.branch})`
+                              : item.nonRepo
+                                ? " (非 Git)"
+                                : ""}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <span className="truncate text-[12px] font-semibold">
+                      Git 工作台
+                    </span>
+                  )}
+                </div>
+              }
               onOpenDiff={(input) => {
                 onOpenDiff(input);
                 onOpenChange(false);

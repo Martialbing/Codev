@@ -280,6 +280,7 @@ fn parse_summary(path: &Path, pi: bool, modified: Option<SystemTime>) -> Option<
         native_session_id: Some(id), native_session_path: Some(path),
         archived: false, pinned: false, read_only: false, imported: true, temporary: false, updated_at,
         preferences: SessionPreferences::default(),
+        subagent: None,
     }))
 }
 
@@ -420,7 +421,7 @@ mod tests {
         assert!(errors.is_empty());
         let pi_rust_found: Vec<_> = found
             .into_iter()
-            .filter(|(_, binding)| binding.harness_id == "pi-rust")
+            .filter(|(_, binding)| crate::agent_host::driver::driver_for(&binding.harness_id).is_managed_pi())
             .collect();
         assert_eq!(pi_rust_found.len(), 1);
         let (found_cwd, binding) = &pi_rust_found[0];

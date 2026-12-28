@@ -363,6 +363,7 @@ impl Host {
             .is_ok_and(|view| super::driver::driver_for(&view.binding.harness_id).is_managed_pi());
         let mut finished = false;
         let mut title_changed = false;
+        let mut pi_inbox_req: Option<(String, String, String, Option<Vec<String>>)> = None;
         self.update(id, Some(&runtime.instance), |v| {
             if matches!(
                 kind.as_str(),
@@ -473,6 +474,7 @@ impl Host {
                 } else {
                     let m = frame.get("message").unwrap_or(&Value::Null);
                     if text(m, "role") == "assistant" {
+                        runtime.touch_activity();
                         let current = v
                             .messages
                             .iter()
@@ -499,6 +501,7 @@ impl Host {
                 }
             }
             "message_end" => {
+                runtime.touch_activity();
                 let m = frame.get("message").unwrap_or(&Value::Null);
                 let role = text(m, "role");
                 if role == "assistant" {
@@ -560,11 +563,30 @@ impl Host {
                         }
                         part.raw_kind = "confirmed_user".into();
                         part.source_event_id = None;
-                        if let Some(pending) = v.messages.iter_mut().find(|old| {
-                            old.role == "user" && old.raw_kind == "pending_user_echo"
-                                && old.text == part.text && old.images.len() == part.images.len()
-                        }) {
+                        let matched_idx = v
+                            .messages
+                            .iter()
+                            .position(|old| {
+                                old.role == "user"
+                                    && old.raw_kind == "pending_user_echo"
+                                    && old.optimistic_id.is_some()
+                                    && part.optimistic_id.is_some()
+                                    && old.optimistic_id == part.optimistic_id
+                            })
+                            .or_else(|| {
+                                v.messages.iter().position(|old| {
+                                    old.role == "user"
+                                        && old.raw_kind == "pending_user_echo"
+                                        && old.text == part.text
+                                        && old.images.len() == part.images.len()
+                                })
+                            });
+                        if let Some(idx) = matched_idx {
+                            let pending = &mut v.messages[idx];
                             pending.raw_kind = "confirmed_user".into();
+                            if pending.optimistic_id.is_none() {
+                                pending.optimistic_id = part.optimistic_id.take();
+                            }
                             continue;
                         }
                         if let Some(pi) = runtime.pi_state() {
@@ -574,6 +596,9 @@ impl Host {
                             }) {
                                 let item = tracked.remove(index);
                                 part.id = text(&item, "id");
+                                if let Some(opt_id) = item.get("optimisticId").and_then(Value::as_str) {
+                                    part.optimistic_id = Some(opt_id.to_string());
+                                }
                                 v.messages.retain(|m| m.id != part.id);
                             }
                         }
@@ -582,6 +607,7 @@ impl Host {
                 }
             }
             "tool_execution_start" => {
+                runtime.touch_activity();
                 let mut tool = Message {
                     id: format!("tool:{}", text(&frame, "toolCallId")),
                     kind: "toolCall".into(),
@@ -637,16 +663,30 @@ impl Host {
                 let method = text(&frame, "method");
                 if matches!(method.as_str(), "select" | "confirm" | "input" | "editor") {
                     if !v.pending_requests.iter().any(|p| p.id == request_id) {
+                        let title = text(&frame, "title");
+                        let message = text(&frame, "message");
+                        let options = frame
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let inbox_opts = match method.as_str() {
+                            "confirm" => Some(vec!["批准一次".into(), "拒绝".into()]),
+                            "select" => super::bot::extract_inbox_options(&options),
+                            _ => None,
+                        };
+                        pi_inbox_req = Some((
+                            request_id.clone(),
+                            title.clone(),
+                            message.clone(),
+                            inbox_opts,
+                        ));
                         v.pending_requests.push(PendingRequest {
                             id: request_id,
                             kind: method,
-                            title: text(&frame, "title"),
-                            message: text(&frame, "message"),
-                            options: frame
-                                .get("options")
-                                .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_default(),
+                            title,
+                            message,
+                            options,
                             default_value: frame
                                 .get("prefill")
                                 .or_else(|| frame.get("text"))
@@ -716,9 +756,7 @@ impl Host {
                 }
             }
             "agent_end" => {
-                for message in &mut v.messages {
-                    message.streaming = false;
-                }
+                settle_unfinished_turn_messages(v, false);
             }
             "session_info_changed" => {
                 if let Some(title) = frame
@@ -765,9 +803,11 @@ impl Host {
                 finished = !still_compacting && v.busy() && v.state != "starting";
                 if finished {
                     v.state = "idle".into();
-                    if frame["aborted"] == true {
+                    let aborted = frame["aborted"] == true;
+                    if aborted {
                         v.error = None;
                     }
+                    settle_unfinished_turn_messages(v, aborted);
                 }
                 if let Some(error) = frame["error"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     if frame["aborted"] != true {
@@ -829,6 +869,9 @@ impl Host {
             _ => {}
         }
         });
+        if let Some((req_id, title, msg, opts)) = pi_inbox_req {
+            self.project_permission_to_inbox(id, &req_id, &title, &msg, opts);
+        }
         if title_changed {
             let _ = self.persist(id);
         }
@@ -854,9 +897,14 @@ impl Host {
         }
     }
     pub fn turn_finished(self: &Arc<Self>, id: &str, runtime: &Arc<Runtime>) {
+        self.orchestration.clear_inbound_hop(id);
         self.browser.finish(id, &runtime.instance);
         runtime.references.clear();
         let _ = self.persist(id);
+        self.notify_handoff_turn(id);
+        self.on_subagent_turn_finished(id, runtime);
+        self.settle_bot_mail_asks(id);
+        self.mark_session_unread(id);
         let host = self.clone();
         let id = id.to_string();
         let runtime = runtime.clone();
@@ -866,6 +914,20 @@ impl Host {
             None
         };
         tokio::spawn(async move {
+            if let Some(actor_id) = host.try_begin_auto_handoff(&id) {
+                if let Err(err) = host
+                    .execute_bot_handoff(
+                        &actor_id,
+                        super::bot::handoff::HandoffTrigger::Auto,
+                        None,
+                        true,
+                        true,
+                    )
+                    .await
+                {
+                    log::warn!("[agent_host] bot auto handoff failed ({actor_id}): {err}");
+                }
+            }
             let queue_runtime = if runtime.bridge.wire == Wire::Pi && host.view(&id).is_ok_and(|v| {
                 !v.busy() && v.error.is_none()
                     && ((!v.queue_paused && !v.queue.is_empty()) || !lock(&runtime.pending_config).is_empty())

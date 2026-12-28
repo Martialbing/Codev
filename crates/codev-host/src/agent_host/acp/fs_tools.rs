@@ -18,33 +18,51 @@ impl Host {
         if !write && policy.read == "deny" {
             return Err("当前策略禁止代理读取工作区文件".into());
         }
-        let root = lock(&self.state)
+        let root_raw = lock(&self.state)
             .workspaces
             .get(&view.binding.workspace_id)
             .map(|w| w.cwd.clone())
             .ok_or("工作区不存在")?;
-        let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
-        let requested = PathBuf::from(text(params, "path"));
-        let requested = if requested.is_absolute() {
-            requested
-        } else {
-            root.join(requested)
-        };
-        let canonical = if requested.exists() {
-            std::fs::canonicalize(&requested)
-        } else {
-            requested
-                .parent()
-                .ok_or("文件路径无效")
-                .and_then(|p| std::fs::canonicalize(p).map_err(|_| "父目录不存在"))
-                .map(|p| p.join(requested.file_name().unwrap_or_default()))
-                .map_err(std::io::Error::other)
-        }
-        .map_err(|e| e.to_string())?;
-        let outside_allowed = allow_outside_policy
-            && (policy.allow_outside_workspace
-                || policy.permission == "allow_all"
-                || (!write && policy.permission == "allow_read"));
+        let req_raw = PathBuf::from(text(params, "path"));
+        let (root, canonical) = tokio::task::spawn_blocking(move || {
+            let root = std::fs::canonicalize(root_raw).map_err(|e| e.to_string())?;
+            let requested = if req_raw.is_absolute() {
+                req_raw
+            } else {
+                root.join(req_raw)
+            };
+            let canonical = if requested.exists() {
+                std::fs::canonicalize(&requested).map_err(|e| e.to_string())?
+            } else {
+                // Walk up to the nearest existing ancestor so creating files inside
+                // not-yet-created nested directories works while rejecting `..` escapes.
+                let mut suffix = Vec::new();
+                let mut cursor = requested.as_path();
+                loop {
+                    if cursor.exists() {
+                        break;
+                    }
+                    let name = cursor.file_name().ok_or("父目录不存在")?;
+                    if name == std::ffi::OsStr::new("..") {
+                        return Err("文件路径不能包含 ..".into());
+                    }
+                    suffix.push(name.to_os_string());
+                    cursor = cursor.parent().ok_or("父目录不存在")?;
+                }
+                let mut base = std::fs::canonicalize(cursor).map_err(|e| e.to_string())?;
+                for part in suffix.into_iter().rev() {
+                    if part == std::ffi::OsStr::new("..") {
+                        return Err("文件路径不能包含 ..".into());
+                    }
+                    base.push(part);
+                }
+                base
+            };
+            Ok::<_, String>((root, canonical))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let outside_allowed = allow_outside_policy && policy.allow_outside_workspace;
         if !outside_allowed && !canonical.starts_with(&root) {
             return Err("代理文件请求超出绑定工作区".into());
         }
@@ -84,6 +102,8 @@ impl Host {
                 };
                 let acp = runtime.acp_state().ok_or("非 ACP 运行时")?;
                 let request_id = format!("fs-write:{}", new_id());
+                let fs_title = format!("写入工作区文件：{rel}");
+                let fs_preview = preview.clone();
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 lock(&acp.fs_approvals).insert(request_id.clone(), tx);
                 self.update(id, Some(&runtime.instance), |v| {
@@ -91,7 +111,7 @@ impl Host {
                     v.pending_requests.push(PendingRequest {
                         id: request_id.clone(),
                         kind: "permission".into(),
-                        title: format!("写入工作区文件：{rel}"),
+                        title: fs_title.clone(),
                         message: preview,
                         options: vec![
                             json!({"optionId":"allow_once","name":"允许本次写入","kind":"allow_once"}),
@@ -101,6 +121,17 @@ impl Host {
                         default_value: "reject".into(),
                     });
                 });
+                self.project_permission_to_inbox(
+                    id,
+                    &request_id,
+                    &fs_title,
+                    &fs_preview,
+                    Some(vec![
+                        "允许本次写入".into(),
+                        "本会话允许自动写入".into(),
+                        "拒绝写入".into(),
+                    ]),
+                );
                 let approved = rx.await.unwrap_or(false);
                 self.update(id, Some(&runtime.instance), |v| {
                     v.pending_requests.retain(|p| p.id != request_id);

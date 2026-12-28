@@ -2,7 +2,11 @@
 //! Renders an anti-aliased (4x4 SSAA) modern pointer with soft drop shadow, hover halo,
 //! press ripple ring, scroll chevrons, and curved eased gliding.
 use super::*;
-use std::{cell::RefCell, ptr::{null, null_mut}};
+use std::{
+    cell::RefCell,
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, Ordering},
+};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT, SIZE},
     Graphics::Gdi::*,
@@ -44,13 +48,15 @@ struct DibSurface {
 
 impl DibSurface {
     fn new(side: i32) -> Result<Self, String> {
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: side,
-            biHeight: -side,
-            biPlanes: 1,
-            biBitCount: 32,
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: side,
+                biHeight: -side,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
             ..Default::default()
         };
         unsafe {
@@ -152,6 +158,8 @@ thread_local! {
     static CURSORS: RefCell<HashMap<String, Cursor>> = RefCell::new(HashMap::new());
 }
 
+static HAS_CURSORS: AtomicBool = AtomicBool::new(false);
+
 impl Drop for Cursor {
     fn drop(&mut self) {
         unsafe {
@@ -166,12 +174,29 @@ impl Drop for Cursor {
 }
 
 pub(in crate::modules) fn hide(view: &tauri::Webview) {
+    if !HAS_CURSORS.load(Ordering::Acquire) {
+        return;
+    }
     let label = view.label().to_owned();
-    let _ = view.run_on_main_thread(move || CURSORS.with(|all| { all.borrow_mut().remove(&label); }));
+    let _ = view.run_on_main_thread(move || {
+        CURSORS.with(|all| {
+            let mut all = all.borrow_mut();
+            all.remove(&label);
+            HAS_CURSORS.store(!all.is_empty(), Ordering::Release);
+        });
+    });
 }
 
 pub(crate) fn hide_all(app: &tauri::AppHandle) {
-    let _ = app.run_on_main_thread(|| CURSORS.with(|all| { all.borrow_mut().clear(); }));
+    if !HAS_CURSORS.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = app.run_on_main_thread(|| {
+        CURSORS.with(|all| {
+            all.borrow_mut().clear();
+            HAS_CURSORS.store(false, Ordering::Release);
+        });
+    });
 }
 
 pub(super) fn retain(app: &tauri::AppHandle, tasks: &[BrowserTask]) {
@@ -181,7 +206,9 @@ pub(super) fn retain(app: &tauri::AppHandle, tasks: &[BrowserTask]) {
     let app_clone = app.clone();
     let _ = app.run_on_main_thread(move || {
         CURSORS.with(|all| {
-            all.borrow_mut().retain(|label, _| active.contains(label));
+            let mut all = all.borrow_mut();
+            all.retain(|label, _| active.contains(label));
+            HAS_CURSORS.store(!all.is_empty(), Ordering::Release);
         });
         // Ensure every active, visible working tab immediately displays a resting pointer.
         for tab_id in active_tabs {
@@ -238,6 +265,7 @@ fn ensure_resting(view: &tauri::Webview) {
             };
             if draw(owner, parent, &mut cursor, rest, Visual::Idle).is_ok() {
                 all.insert(label, cursor);
+                HAS_CURSORS.store(true, Ordering::Release);
             }
         });
     });
@@ -456,7 +484,7 @@ fn sample_color(lx: f64, ly: f64, visual: Visual) -> [f64; 4] {
 
     if matches!(visual, Visual::Idle) {
         // Resting cursor stays visible at 68% opacity instead of disappearing.
-        for k in 0..4 { c[k] *= 0.68; }
+        for ch in &mut c { *ch *= 0.68; }
     }
 
     c
@@ -578,6 +606,7 @@ fn draw(owner: HWND, parent: HWND, cursor: &mut Cursor, point: Point, visual: Vi
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn frame(view: &tauri::Webview, permit: &Permit, point: Point, visual: Visual, t: f64, seq: u64, curved: bool, busy: bool) -> Result<bool, String> {
     let (tx, rx) = oneshot::channel();
     let label = view.label().to_owned();
@@ -597,10 +626,12 @@ async fn frame(view: &tauri::Webview, permit: &Permit, point: Point, visual: Vis
                 || unsafe { IsWindowVisible(parent) == 0 || IsWindowVisible(owner) == 0 || IsIconic(owner) != 0 }
             {
                 all.remove(&label);
+                HAS_CURSORS.store(!all.is_empty(), Ordering::Release);
                 return Ok(false);
             }
             if all.get(&label).is_some_and(|c| c.parent != parent || c.owner != owner) {
                 all.remove(&label);
+                HAS_CURSORS.store(!all.is_empty(), Ordering::Release);
             }
             let c = all.entry(label).or_insert_with(|| Cursor {
                 owner,
@@ -612,6 +643,7 @@ async fn frame(view: &tauri::Webview, permit: &Permit, point: Point, visual: Vis
                 last: Point { x: point.width * 0.5, y: point.height * 0.5, ..point },
                 busy,
             });
+            HAS_CURSORS.store(true, Ordering::Release);
             c.sequence = seq;
             c.busy = busy;
             let next = if curved { c.last.arc_to(point, t) } else { c.last.between(point, t) };

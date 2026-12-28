@@ -1,32 +1,76 @@
-import type { Capabilities } from "./generated/contracts";
-export type {
+import type {
   Capabilities,
+  ForgeInboxSnapshot,
+  HarnessDescriptor,
+  PendingRequest,
+  SubagentMeta,
+  VcsSnapshot,
+  Workspace as GeneratedWorkspace,
+} from "./generated/contracts";
+export type {
+  BlackboardRow,
+  BotActorConfig,
+  BotActorRow,
+  Capabilities,
+  ForgeAuthStatus,
+  ForgeCheckRun,
+  ForgeComment,
+  ForgeInboxSnapshot,
+  ForgeIssue,
+  ForgeLabel,
+  ForgeNotification,
+  ForgePrFile,
+  ForgePullRequest,
+  ForgeRepoOption,
+  ForgeRepoRef,
+  ForgeUploadedImage,
+  FreedomInboxRow,
+  HarnessDescriptor,
   HarnessRuntimeComponent,
   HarnessRuntimeStatus,
   HostErrorCode,
   HostErrorPayload,
+  OrchestrationSettings,
+  PendingRequest,
+  RunOutcome,
+  SubagentMeta,
+  VcsBranch,
+  VcsCommit,
+  VcsCommitDetail,
+  VcsCommitFile,
+  VcsConflictVersions,
+  VcsCounts,
+  VcsDiffPayload,
+  VcsDoctorIssue,
+  VcsDoctorReport,
+  VcsEntry,
+  VcsRefBadge,
+  VcsRemoteInfo,
+  VcsSnapshot,
+  VcsStashEntry,
+  VcsTurnDiffSummary,
+  VcsTurnFileSummary,
+  VcsWorktree,
 } from "./generated/contracts";
 
 export type ConnectionOptions = { endpoint: string; token: string };
 
-export type Harness = {
-  id: string;
-  displayName: string;
+export type Harness = Omit<HarnessDescriptor, "kind"> & {
   kind: "nativePi" | "acp";
-  command: string;
-  args: string[];
-  installed: boolean;
-  capabilities: Capabilities;
 };
 
-export function isPiHarness(id: string): boolean {
-  return id === "pi" || id === "pi-rust";
+export function isPiHarness(
+  harnessOrId?: string | { id?: string; kind?: string } | null,
+): boolean {
+  if (!harnessOrId) return false;
+  if (typeof harnessOrId === "object") {
+    if (harnessOrId.kind) return harnessOrId.kind === "nativePi";
+    return isPiHarness(harnessOrId.id);
+  }
+  return harnessOrId === "pi" || harnessOrId === "pi-rust";
 }
 
-export type Workspace = {
-  id: string;
-  cwd: string;
-  title: string;
+export type Workspace = Omit<GeneratedWorkspace, "manual" | "kind"> & {
   manual?: boolean;
   kind?: "regular" | "chat";
 };
@@ -76,15 +120,7 @@ export type AgentMessage = {
   rawKind: string;
   createdAt?: number;
   sourceEventId?: string;
-};
-
-export type PendingRequest = {
-  id: string;
-  kind: string;
-  title: string;
-  message: string;
-  options: Array<string | { optionId: string; name: string; kind?: string }>;
-  defaultValue: string;
+  optimisticId?: string;
 };
 
 export type ConfigChoice = {
@@ -114,10 +150,13 @@ export type SessionSummary = {
   readOnly: boolean;
   imported: boolean;
   temporary?: boolean;
+  subagent?: SubagentMeta | null;
+  unreadMail?: number;
   instanceId: string | null;
   revision?: number;
   state: string;
   error?: string | null;
+  pendingRequestCount?: number;
   preview?: string;
 };
 
@@ -210,209 +249,6 @@ export type PairedDevices = {
   hasActiveChallenge?: boolean;
 };
 
-export type VcsCounts = {
-  staged: number;
-  modified: number;
-  untracked: number;
-  conflicted: number;
-};
-
-export type VcsEntry = {
-  path: string;
-  indexStatus: string;
-  worktreeStatus: string;
-  staged: boolean;
-  unstaged: boolean;
-  untracked: boolean;
-  conflicted: boolean;
-  renameFrom?: string;
-};
-
-export type VcsRemoteInfo = {
-  name: string;
-  fetchUrl: string;
-  pushUrl: string;
-};
-
-export type VcsSnapshot = {
-  snapshotId: number;
-  worktreeRoot: string;
-  commonGitDir: string;
-  isWorktree: boolean;
-  repoName: string;
-  repoState:
-    | "Normal"
-    | "Merging"
-    | "Rebasing"
-    | "CherryPicking"
-    | "Reverting"
-    | "Detached"
-    | "Empty"
-    | string;
-  headOid: string;
-  branch: string;
-  detached: boolean;
-  empty: boolean;
-  upstream?: string;
-  ahead: number;
-  behind: number;
-  counts: VcsCounts;
-  entries: VcsEntry[];
-  remotes: VcsRemoteInfo[];
-  authorConfigured: boolean;
-  truncated: boolean;
-};
-
-export type VcsBranch = {
-  name: string;
-  fullName: string;
-  remote?: string;
-  isCurrent: boolean;
-  isRemote: boolean;
-  upstream?: string;
-  ahead: number;
-  behind: number;
-  commitOid: string;
-  subject: string;
-  worktreePath?: string;
-};
-
-export type VcsWorktree = {
-  path: string;
-  headOid: string;
-  branch?: string;
-  isMain: boolean;
-  isLocked: boolean;
-  lockReason?: string;
-  prunable: boolean;
-  sessionIds: string[];
-};
-
-export type VcsRefBadge = {
-  label: string;
-  kind: "head" | "local" | "remote" | "tag" | string;
-};
-
-export type VcsCommit = {
-  hash: string;
-  shortHash: string;
-  parents: string[];
-  subject: string;
-  body: string;
-  author: string;
-  email: string;
-  timestamp: number;
-  dateDisplay: string;
-  refs: VcsRefBadge[];
-};
-
-export type VcsCommitFile = {
-  path: string;
-  status: string;
-  oldPath?: string;
-  additions: number;
-  deletions: number;
-};
-
-export type VcsCommitDetail = {
-  commit: VcsCommit;
-  files: VcsCommitFile[];
-};
-
-export type VcsStashEntry = {
-  index: number;
-  refName: string;
-  message: string;
-  branch?: string;
-  dateDisplay: string;
-};
-
-export type VcsDiffPayload = {
-  path: string;
-  originalLabel: string;
-  modifiedLabel: string;
-  original: string;
-  modified: string;
-  unified: string;
-  truncated: boolean;
-  binary: boolean;
-};
-
-export type VcsConflictVersions = {
-  path: string;
-  base: string;
-  ours: string;
-  theirs: string;
-  working: string;
-  oursLabel: string;
-  theirsLabel: string;
-};
-
-export type VcsDoctorIssue = {
-  id: string;
-  severity: "error" | "warning" | "info" | string;
-  title: string;
-  detail: string;
-  fixable: boolean;
-};
-
-export type VcsDoctorReport = {
-  gitInstalled: boolean;
-  gitVersion?: string;
-  gitPath?: string;
-  isRepo: boolean;
-  userName?: string;
-  userEmail?: string;
-  defaultBranch?: string;
-  autocrlf?: string;
-  pullRebase?: string;
-  fetchPrune?: string;
-  credentialHelper?: string;
-  ghInstalled: boolean;
-  ghAuthenticated: boolean;
-  issues: VcsDoctorIssue[];
-};
-
-export type VcsTurnFileSummary = {
-  path: string;
-  status: string;
-  staged: boolean;
-  untracked: boolean;
-  additions?: number;
-  deletions?: number;
-};
-
-export type VcsTurnDiffSummary = {
-  turnId: string;
-  worktreeRoot: string;
-  branch: string;
-  baseHeadOid: string;
-  headOid: string;
-  changedFiles: VcsTurnFileSummary[];
-  newCommits: number;
-  dirtyBefore: number;
-  dirtyAfter: number;
-};
-
-export type ForgeRepoRef = {
-  provider: string;
-  host: string;
-  owner: string;
-  repo: string;
-  fullName: string;
-};
-
-export type ForgeRepoOption = {
-  fullName: string;
-  owner: string;
-  repo: string;
-  host: string;
-  private: boolean;
-  openIssuesCount: number;
-  updatedAt: string;
-  localRoot?: string;
-};
-
 export type ForgeTarget =
   | string
   | {
@@ -420,105 +256,6 @@ export type ForgeTarget =
       repoFullName?: string;
       host?: string;
     };
-
-export type ForgeAuthStatus = {
-  source: "pat" | "gh" | "none" | string;
-  authenticated: boolean;
-  login?: string;
-  hasSavedPat: boolean;
-  ghInstalled: boolean;
-  imageRepo?: string;
-};
-
-export type ForgeUploadedImage = {
-  url: string;
-  repoFullName: string;
-  branch: string;
-  path: string;
-  usedFallbackRepo: boolean;
-};
-
-export type ForgeLabel = {
-  name: string;
-  color: string;
-};
-
-export type ForgeNotification = {
-  id: string;
-  reason: string;
-  unread: boolean;
-  subjectType: string;
-  title: string;
-  number?: number;
-  repoFullName: string;
-  htmlUrl: string;
-  updatedAt: string;
-};
-
-export type ForgeIssue = {
-  id: number;
-  number: number;
-  title: string;
-  state: string;
-  body: string;
-  author: string;
-  labels: ForgeLabel[];
-  commentsCount: number;
-  updatedAt: string;
-  htmlUrl: string;
-  isAssignedToMe: boolean;
-};
-
-export type ForgeComment = {
-  id: number;
-  author: string;
-  body: string;
-  createdAt: string;
-  htmlUrl: string;
-};
-
-export type ForgeCheckRun = {
-  id: number;
-  name: string;
-  status: string;
-  conclusion?: string;
-  htmlUrl: string;
-};
-
-export type ForgePullRequest = {
-  id: number;
-  number: number;
-  title: string;
-  state: string;
-  draft: boolean;
-  body: string;
-  author: string;
-  headRef: string;
-  baseRef: string;
-  headSha: string;
-  updatedAt: string;
-  htmlUrl: string;
-  checksStatus: "success" | "failure" | "pending" | "neutral" | string;
-};
-
-export type ForgePrFile = {
-  filename: string;
-  status: string;
-  additions: number;
-  deletions: number;
-  patch?: string;
-};
-
-export type ForgeInboxSnapshot = {
-  repo?: ForgeRepoRef;
-  auth: ForgeAuthStatus;
-  notifications: ForgeNotification[];
-  issues: ForgeIssue[];
-  pulls: ForgePullRequest[];
-  unreadCount: number;
-  lastSyncedAt: number;
-  error?: string;
-};
 
 export type ParsedVcsError = {
   code: string | null;
@@ -546,6 +283,9 @@ export type HostSnapshot = {
   harnesses: Harness[];
   vcsSnapshots?: VcsSnapshot[];
   forgeInboxes?: ForgeInboxSnapshot[];
+  unreadSessionIds?: string[];
+  needsAttentionCount?: number;
+  attentionPrefs?: import("./generated/contracts").AttentionPrefs;
 };
 
 export type HostEvent = {
@@ -559,7 +299,14 @@ export type HostEvent = {
 
 export type Frame =
   | { type: "snapshot" | "resync"; snapshot: HostSnapshot }
-  | { type: "event"; event: HostEvent };
+  | { type: "event"; event: HostEvent }
+  | {
+      type: "replay_ready";
+      protocolVersion: number;
+      serverId: string;
+      sequence: number;
+    }
+  | { type: "resync_required"; sequence: number };
 
 export const isBusy = (session?: SessionSummary) =>
   !!session &&

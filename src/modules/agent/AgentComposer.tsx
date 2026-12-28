@@ -15,14 +15,18 @@ import {
 import { VoiceInputButton } from "@/modules/voice";
 import { BrowserGrantButton, BrowserNotice, resolveBrowserGrantForSend, useThreadBrowser } from "./BrowserControls";
 import { SessionReferences } from "./SessionReferenceChips";
-import { mergeReferences, referenceChoices, referenceTrigger, splitReferences } from "./sessionReferences";
+import {
+  mergeReferences,
+  referenceChoices,
+  referenceTrigger,
+  splitReferences,
+} from "./sessionReferences";
 import { SkillMentionInput } from "@/modules/agent/SkillMentionInput";
 import { ZoomableImage } from "@/modules/reader";
 import {
   base64ImageSrc,
   draftHasPayload,
   prepareAgentImageFromFile,
-  splitUserAttachmentText,
   withAttachmentPrompt,
 } from "./attachments";
 import {
@@ -33,11 +37,8 @@ import {
 import { HugeiconsIcon } from "@hugeicons/react";
 import ArrowUp01Icon from "@hugeicons/core-free-icons/ArrowUp01Icon";
 import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
-import Delete02Icon from "@hugeicons/core-free-icons/Delete02Icon";
-import PencilEdit01Icon from "@hugeicons/core-free-icons/PencilEdit01Icon";
+import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
 import {
-  canAcceptViewportSlot,
-  MAX_AGENT_VIEWPORTS,
   notifyAgent,
   resolveAgentImageSupport,
   useAgentStore,
@@ -55,6 +56,9 @@ import {
   type AgentImage,
   type SessionView,
 } from "./types";
+import "./agent.css";
+import { AgentComposerQueue } from "./AgentComposerQueue";
+import { HOST_OPS } from "@/shared/host-rpc";
 
 type Skill = {
   name: string;
@@ -62,11 +66,18 @@ type Skill = {
   source?: string;
   description?: string;
 };
+export type ComposerBotOption = {
+  id: string;
+  label: string;
+  description?: string;
+  roleLabel: string;
+};
+
 type Invocation = {
   token: string;
   label: string;
   description?: string;
-  group: "命令" | "技能" | "线程";
+  group: "命令" | "技能" | "线程" | "Bot";
   source: string;
   local?: "compact" | "fork";
 };
@@ -104,10 +115,26 @@ const EMPTY: Draft = {
   localCommand: null,
 };
 
-export function AgentComposer({ session }: { session: SessionView }) {
+export function AgentComposer({
+  session,
+  compact = false,
+  touchCompact = false,
+  botMentions,
+  onInterceptSend,
+  placeholderOverride,
+}: {
+  session: SessionView;
+  compact?: boolean;
+  touchCompact?: boolean;
+  botMentions?: ComposerBotOption[];
+  onInterceptSend?: (text: string) => Promise<boolean>;
+  placeholderOverride?: string;
+}) {
   const draft = useAgentStore((s) => s.drafts[session.id] ?? EMPTY);
   const connected = useAgentStore((s) => s.connection === "connected");
   const mobile = useAgentStore((s) => s.mobile);
+  const enterInsertsNewline = Boolean(touchCompact);
+  const [busySendMode, setBusySendMode] = useState<"queue" | "steer">("queue");
   const browserTask = useThreadBrowser(session.id);
   const workspace = useAgentStore((s) =>
     s.workspaces.find((w) => w.id === session.workspaceId),
@@ -121,7 +148,8 @@ export function AgentComposer({ session }: { session: SessionView }) {
   const harnessDisplayName =
     harnesses.find((h) => h.id === session.harnessId)?.displayName ??
     session.harnessId;
-  const nativePi = isPiHarness(session.harnessId);
+  const activeHarness = harnesses.find((h) => h.id === session.harnessId);
+  const nativePi = isPiHarness(activeHarness ?? session.harnessId);
   const [filter, setFilter] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -165,7 +193,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
     void useAgentStore
       .getState()
       .command<{ skills?: Skill[] }>(
-        "workspace.skills",
+        HOST_OPS.workspaceSkills,
         {
           workspaceId: session.workspaceId,
           harnessId: session.harnessId,
@@ -292,7 +320,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
     )
       return;
     const store = useAgentStore.getState();
-    void store.command("session.connect", {}, session.id).catch(store.report);
+    void store.command(HOST_OPS.sessionConnect, {}, session.id).catch(store.report);
   }, [
     session.capabilities.supportsSkills,
     session.capabilities.supportsOfflineModelConfig,
@@ -337,7 +365,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
     setSendError(null);
     void useAgentStore
       .getState()
-      .command<SessionView>("session.models.refresh", {}, session.id)
+      .command<SessionView>(HOST_OPS.sessionModelsRefresh, {}, session.id)
       .catch((error) =>
         setSendError(error instanceof Error ? error.message : String(error)),
       )
@@ -356,7 +384,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
     (command) =>
       command.name &&
       !(
-        session.harnessId === "pi" &&
+        session.capabilities.filtersSkillSlashCommands &&
         ["picot-config", "picot-custom-ui", "llama"].includes(command.name)
       ),
   );
@@ -414,8 +442,27 @@ export function AgentComposer({ session }: { session: SessionView }) {
       local: "fork",
     });
   }
+  const botMatches: Invocation[] =
+    pickingThread && botMentions?.length
+      ? botMentions
+          .filter((bot) =>
+            `${bot.label} ${bot.description ?? ""} ${bot.roleLabel}`
+              .toLowerCase()
+              .includes(trigger.query.toLowerCase()),
+          )
+          .map((bot) => ({
+            token: `@${bot.label}`,
+            label: bot.label,
+            description: bot.description,
+            group: "Bot" as const,
+            source: bot.roleLabel,
+          }))
+      : [];
   const matches: Invocation[] = pickingThread && sessions && workspaces
-    ? referenceChoices(session, sessions, workspaces, draft.sessionRefs ?? [], trigger.query, allWorkspaces)
+    ? [
+        ...botMatches,
+        ...referenceChoices(session, sessions, workspaces, draft.sessionRefs ?? [], trigger.query, allWorkspaces),
+      ]
     : trigger
     ? entries
         .filter((entry) => trigger.prefix === "/" || entry.group === "技能")
@@ -430,7 +477,16 @@ export function AgentComposer({ session }: { session: SessionView }) {
     if (!trigger || (entry.local && busy)) return;
     let before = draft.text.slice(0, trigger.start);
     const after = draft.text.slice(trigger.end);
-    if (entry.group === "线程") {
+    if (entry.group === "Bot") {
+      const inserted = `@${entry.label} `;
+      const text = `${before}${inserted}${after.replace(/^\s+/u, "")}`;
+      update({ text });
+      const caret = before.length + inserted.length;
+      requestAnimationFrame(() => {
+        input.current?.focus();
+        input.current?.setSelectionRange(caret, caret);
+      });
+    } else if (entry.group === "线程") {
       if ((draft.sessionRefs?.length ?? 0) >= 8) {
         setSendError("每条消息最多引用 8 个线程");
         return;
@@ -578,7 +634,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
           await useAgentStore
             .getState()
             .command(
-              "session.compact",
+              HOST_OPS.sessionCompact,
               { instructions: localMatch?.[2] ?? "" },
               session.id,
             );
@@ -588,15 +644,9 @@ export function AgentComposer({ session }: { session: SessionView }) {
             return;
           }
           const state = useAgentStore.getState();
-          if (!canAcceptViewportSlot(state.slots)) {
-            notifyAgent(
-              `最多支持 ${MAX_AGENT_VIEWPORTS} 个视口，请先清空或关闭一个视口后再分叉`,
-              "info",
-            );
-            return;
-          }
+          const wasBusy = isBusy(session);
           const view = await state.command<SessionView>(
-            "session.fork",
+            HOST_OPS.sessionFork,
             {},
             session.id,
           );
@@ -604,7 +654,12 @@ export function AgentComposer({ session }: { session: SessionView }) {
             sessions: { ...current.sessions, [view.id]: view },
             views: { ...current.views, [view.id]: view },
           }));
-          await useAgentStore.getState().select(view.id);
+          notifyAgent(
+            wasBusy
+              ? `已从最近完成的回复分叉：${view.title}`
+              : `已分叉：${view.title}`,
+            "info",
+          );
           recordPrompt(original.text);
           if (
             useAgentStore.getState().drafts[session.id]?.text === original.text
@@ -620,15 +675,47 @@ export function AgentComposer({ session }: { session: SessionView }) {
       return;
     }
     const finalText = withAttachmentPrompt(original.text, original.files);
+    if (
+      onInterceptSend &&
+      !original.images.length &&
+      !original.files.length &&
+      !draft.sessionRefs?.length
+    ) {
+      setSending(true);
+      try {
+        if (await onInterceptSend(finalText)) {
+          recordPrompt(original.text);
+          setTrigger(null);
+          setPasteNotice(null);
+          if (useAgentStore.getState().drafts[session.id] === draft)
+            update({ ...EMPTY, localCommand: null });
+          input.current?.focus();
+          return;
+        }
+      } catch (error) {
+        setSendError(error instanceof Error ? error.message : String(error));
+        return;
+      } finally {
+        setSending(false);
+      }
+    }
     setSending(true);
+    const supportsLiveSteer = Boolean(session.capabilities.supportsLiveSteer);
+    const effectiveSteer =
+      steer || (busy && !starting && supportsLiveSteer && busySendMode === "steer");
     const steerNow =
-      busy && !starting && (steer || liveSteerAwaitingBackground);
+      busy && !starting && (effectiveSteer || liveSteerAwaitingBackground);
     const browserGrant = resolveBrowserGrantForSend(draft.browser, browserTask);
+    const optimisticId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `opt-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     try {
       await useAgentStore.getState().command(
-        "session.prompt",
+        HOST_OPS.sessionPrompt,
         {
           text: finalText,
+          optimisticId,
           ...(browserGrant ? { browser: browserGrant } : {}),
           ...(draft.sessionRefs?.length ? { sessionRefs: draft.sessionRefs } : {}),
           images: original.images,
@@ -651,6 +738,9 @@ export function AgentComposer({ session }: { session: SessionView }) {
       setSending(false);
     }
   };
+  const supportsLiveSteer = Boolean(session.capabilities.supportsLiveSteer);
+  const showBusyModeSwitch =
+    busy && !starting && supportsLiveSteer && !liveSteerAwaitingBackground;
   const notice = sendError ?? session.error;
   const sendLabel = modelUnavailable
     ? modelPending
@@ -659,10 +749,14 @@ export function AgentComposer({ session }: { session: SessionView }) {
         : "正在加载模型…"
       : "请先选择可用模型"
     : busy && !starting && !liveSteerAwaitingBackground
-      ? "加入发送队列"
+      ? supportsLiveSteer && busySendMode === "steer"
+        ? "立即插入当前轮次"
+        : supportsLiveSteer
+          ? "加入发送队列（Ctrl+Enter 立即插队）"
+          : "加入发送队列（本轮结束后发送）"
       : "发送";
   return (
-    <footer className="agent-composer-wrap">
+    <footer className={compact ? "agent-composer-wrap agent-composer-compact" : "agent-composer-wrap"}>
       {notice && (
         <div
           data-testid="agent-composer-notice"
@@ -726,128 +820,16 @@ export function AgentComposer({ session }: { session: SessionView }) {
             </span>
           </div>
         )}
-      {!!session.queue.length && (
-        <div className="agent-queue-card" data-testid="agent-queue-card">
-          <div className="agent-queue-head">
-            <span>
-              {session.queuePaused ? "发送已暂停" : "待发送"} ·{" "}
-              {session.queue.length}
-            </span>
-            <div className="agent-queue-head-actions">
-              {!busy && (
-                <button
-                  type="button"
-                  className="agent-queue-head-btn"
-                  onClick={() => void action("session.queue.flush")}
-                >
-                  继续发送
-                </button>
-              )}
-              <button
-                type="button"
-                className="agent-queue-head-btn"
-                onClick={() => void action("session.queue.clear")}
-              >
-                清空
-              </button>
-            </div>
-          </div>
-          {session.queue.map((item, idx) => {
-            const firstImage = item.images?.[0];
-            const firstImagePayload =
-              firstImage?.thumbnailData || firstImage?.data;
-            return (
-              <div
-                className="agent-queue-row"
-                key={item.id || `${idx}:${item.text.slice(0, 80)}`}
-              >
-                {firstImagePayload && firstImage?.mimeType && (
-                  <img
-                    className="agent-queue-thumb"
-                    src={base64ImageSrc(firstImagePayload, firstImage.mimeType)}
-                    alt="待发送图片"
-                  />
-                )}
-                <div className="agent-queue-text">
-                  {item.steer && (
-                    <span className="agent-queue-badge">插队</span>
-                  )}
-                  <span>
-                    {item.sessionRefs?.map((r) => `@${r.title} `)}
-                    {item.text ||
-                      (item.imageCount ? `图片附件 (${item.imageCount})` : "")}
-                  </span>
-                </div>
-                <div className="agent-queue-actions">
-                  <button
-                    type="button"
-                    title="插队优先发送"
-                    aria-label="插队优先发送"
-                    disabled={
-                      session.state === "stopping" ||
-                      Boolean(item.steer && idx === 0 && !busy)
-                    }
-                    onClick={() =>
-                      void action("session.queue.steer", {
-                        id: item.id,
-                        index: idx,
-                      })
-                    }
-                  >
-                    <HugeiconsIcon icon={ArrowUp01Icon} size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    title="退回输入框编辑"
-                    aria-label="退回输入框编辑"
-                    onClick={() => {
-                      const state = useAgentStore.getState();
-                      void state
-                        .command<{ text: string; images: AgentImage[] }>(
-                          "session.queue.take",
-                          { id: item.id, index: idx },
-                          session.id,
-                        )
-                        .then((entry) => {
-                          const parsed = splitReferences(entry.text);
-                          const { body, attachments } = splitUserAttachmentText(parsed.text);
-                          const current =
-                            useAgentStore.getState().drafts[session.id] ??
-                            EMPTY;
-                          update({
-                            text: [current.text, body]
-                              .filter(Boolean)
-                              .join("\n"),
-                            sessionRefs: mergeReferences(current.sessionRefs, parsed.refs),
-                            files: [...(current.files ?? []), ...attachments],
-                            images: [...current.images, ...entry.images],
-                          });
-                          input.current?.focus();
-                        })
-                        .catch(report);
-                    }}
-                  >
-                    <HugeiconsIcon icon={PencilEdit01Icon} size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    title="删除待发送消息"
-                    aria-label="删除待发送消息"
-                    onClick={() =>
-                      void action("session.queue.remove", {
-                        id: item.id,
-                        index: idx,
-                      })
-                    }
-                  >
-                    <HugeiconsIcon icon={Delete02Icon} size={13} />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+      <AgentComposerQueue
+        session={session}
+        busy={busy}
+        busySendMode={busySendMode}
+        onBusySendModeChange={setBusySendMode}
+        inputRef={input}
+        onAction={action}
+        onUpdateDraft={update}
+        onReport={report}
+      />
       {(() => {
         if (!session.statuses) return null;
         const items = Object.entries(session.statuses)
@@ -968,14 +950,16 @@ export function AgentComposer({ session }: { session: SessionView }) {
           composerKey={session.id}
           skills={[]}
           aria-label="给当前代理发送任务"
+          enterKeyHint={enterInsertsNewline ? "enter" : "send"}
           placeholder={
-            session.readOnly
+            placeholderOverride ??
+            (session.readOnly
               ? "这份原生历史当前只读"
               : session.instanceId
                 ? "输入任务，@ 引用线程，/ 查看命令与技能…"
-                : "输入任务，@ 引用线程，发送时连接代理…"
+                : "输入任务，@ 引用线程，发送时连接代理…")
           }
-          className="agent-prompt reader-scrollbar min-h-24 rounded-none border-0! bg-transparent! px-3 py-3 text-[13px]! shadow-none! outline-none! ring-0! focus-visible:border-0! focus-visible:ring-0! [field-sizing:fixed]"
+          className="agent-prompt reader-scrollbar rounded-none border-0! bg-transparent! px-3 py-3 text-[13px]! shadow-none! outline-none! ring-0! focus-visible:border-0! focus-visible:ring-0! [field-sizing:fixed]"
           value={draft.text}
           disabled={session.readOnly || !connected}
           onChange={(e) => {
@@ -1031,7 +1015,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
               !e.shiftKey &&
               !ime &&
               !e.nativeEvent.isComposing &&
-              !mobile
+              !enterInsertsNewline
             ) {
               e.preventDefault();
               void send(e.ctrlKey || e.metaKey);
@@ -1063,7 +1047,10 @@ export function AgentComposer({ session }: { session: SessionView }) {
           >
             {pickingThread && (
               <div className="mb-1 flex shrink-0 items-center gap-3 border-b border-border/70 px-1.5 pt-1 pb-2">
-                <label className="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 text-muted-foreground focus-within:border-ring">
+                <label
+                  data-glass-input=""
+                  className="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 text-muted-foreground focus-within:border-ring"
+                >
                   <HugeiconsIcon icon={Search01Icon} size={14} className="shrink-0" />
                   <input
                     ref={threadSearch}
@@ -1122,16 +1109,20 @@ export function AgentComposer({ session }: { session: SessionView }) {
                     onMouseEnter={() => setMenuIndex(index)}
                     onClick={() => chooseInvocation(entry)}
                   >
-                    <span className="agent-invocation-name max-w-[55%] truncate" title={entry.label}>{entry.label}</span>
+                    <span className="agent-invocation-name max-w-[55%] truncate" title={entry.label}>
+                      {entry.group === "Bot" ? `@${entry.label}` : entry.label}
+                    </span>
                     <span className="agent-invocation-description">
                       {entry.description}
                     </span>
                     <span className="agent-invocation-source">
                       {entry.local
                         ? "Codev"
-                        : entry.group === "技能"
-                          ? `${entry.source} · 技能`
-                          : entry.source}
+                        : entry.group === "Bot"
+                          ? `Bot · ${entry.source}`
+                          : entry.group === "技能"
+                            ? `${entry.source} · 技能`
+                            : entry.source}
                     </span>
                   </button>
                 ))
@@ -1164,26 +1155,17 @@ export function AgentComposer({ session }: { session: SessionView }) {
                   {modelLabel}
                 </Button>
               </PopoverTrigger>
-              <PopoverContent align="start" className="w-80 max-w-[90vw] p-2">
-                {nativePi && (
-                  <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                    <span>
-                      {busy && activeModelName
-                        ? `本轮使用：${activeModelName}`
-                        : "最新模型目录"}
-                    </span>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={modelLoading}
-                      onClick={() => openModelPicker(true)}
-                    >
-                      {modelLoading ? "刷新中…" : "刷新列表"}
-                    </Button>
-                  </div>
+              <PopoverContent
+                align="start"
+                className="w-64 max-w-[85vw] gap-1.5 rounded-xl p-2.5"
+              >
+                {nativePi && busy && activeModelName && (
+                  <p className="truncate px-1 text-[11px] text-muted-foreground">
+                    本轮使用：{activeModelName}
+                  </p>
                 )}
                 {modelConfigurationError && (
-                  <p role="status" className="mb-2 text-xs text-destructive">
+                  <p role="status" className="px-1 text-xs text-destructive">
                     {modelConfigurationError}
                   </p>
                 )}
@@ -1191,23 +1173,47 @@ export function AgentComposer({ session }: { session: SessionView }) {
                   <Button
                     variant="outline"
                     size="sm"
-                    className="mb-2"
                     onClick={() => void action("session.connect")}
                   >
                     重新连接当前会话
                   </Button>
                 )}
-                <Input
-                  autoFocus
-                  placeholder="搜索当前代理模型"
-                  aria-label="搜索当前代理模型"
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                  className="mb-2 h-8 text-xs!"
-                />
+                <div className="flex items-center gap-1.5">
+                  <div className="relative min-w-0 flex-1">
+                    <HugeiconsIcon
+                      icon={Search01Icon}
+                      size={13}
+                      className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground/75"
+                    />
+                    <Input
+                      autoFocus
+                      aria-label="搜索模型"
+                      value={filter}
+                      onChange={(e) => setFilter(e.target.value)}
+                      className="h-7 w-full rounded-lg pl-7 pr-2 text-xs!"
+                    />
+                  </div>
+                  {nativePi && (
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
+                      disabled={modelLoading}
+                      title={modelLoading ? "刷新中…" : "刷新模型列表"}
+                      aria-label={modelLoading ? "刷新中…" : "刷新模型列表"}
+                      onClick={() => openModelPicker(true)}
+                    >
+                      <HugeiconsIcon
+                        icon={Refresh01Icon}
+                        size={13}
+                        className={modelLoading ? "animate-spin" : undefined}
+                      />
+                    </Button>
+                  )}
+                </div>
                 {nativePi && !session.models.length && (
-                  <p className="p-2 text-xs text-muted-foreground">
-                    没有可用模型，请检查 Pi 的共享模型和登录配置。
+                  <p className="p-1.5 text-xs text-muted-foreground">
+                    无可用模型，请检查模型配置。
                   </p>
                 )}
                 <div className="reader-scrollbar max-h-64 overflow-y-auto">
@@ -1291,7 +1297,7 @@ export function AgentComposer({ session }: { session: SessionView }) {
                 !o.id.includes("thinking") &&
                 o.id !== "model" &&
                 !(
-                  session.harnessId === "acp:codex" &&
+                  session.capabilities.hidesModeConfigOption &&
                   (o.id === "collaboration_mode" || o.id === "fast-mode")
                 ),
             )
@@ -1360,11 +1366,13 @@ export function AgentComposer({ session }: { session: SessionView }) {
           {!mobile && (
             <VoiceInputButton
               disabled={!connected || session.readOnly}
-              onText={(text) => {
+              onText={(text, isStart = true) => {
                 const current =
                   useAgentStore.getState().drafts[session.id]?.text ?? "";
+                const sep =
+                  isStart && current && !/\s$/.test(current) ? " " : "";
                 update({
-                  text: `${current}${current && !/\s$/.test(current) ? " " : ""}${text}`,
+                  text: `${current}${sep}${text}`,
                 });
                 input.current?.focus();
               }}
@@ -1375,11 +1383,45 @@ export function AgentComposer({ session }: { session: SessionView }) {
             session={session}
             onCompact={() => void action("session.compact")}
           />
+          {showBusyModeSwitch && (
+            <div
+              role="group"
+              aria-label="运行中发送方式"
+              className="inline-flex h-7 shrink-0 items-center rounded-full border border-border/60 bg-muted/40 p-0.5 text-[11px]"
+            >
+              <button
+                type="button"
+                aria-pressed={busySendMode === "queue"}
+                title="常规发送等待本轮结束（Ctrl+Enter 可临时插队）"
+                onClick={() => setBusySendMode("queue")}
+                className={`h-6 rounded-full px-2 transition-colors ${
+                  busySendMode === "queue"
+                    ? "bg-accent font-medium text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                排队
+              </button>
+              <button
+                type="button"
+                aria-pressed={busySendMode === "steer"}
+                title="发送后立即注入当前轮次"
+                onClick={() => setBusySendMode("steer")}
+                className={`h-6 rounded-full px-2 transition-colors ${
+                  busySendMode === "steer"
+                    ? "bg-accent font-medium text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                插队
+              </button>
+            </div>
+          )}
           {busy && !starting && (
             <Button
               size="icon-sm"
               variant="secondary"
-              className="rounded-full agent-stop-pulse"
+              className="rounded-full agent-stop-pulse agent-composer-action-btn"
               title={
                 awaitingBackground ? "停止后台任务并结束回合" : "停止当前任务"
               }
@@ -1389,13 +1431,13 @@ export function AgentComposer({ session }: { session: SessionView }) {
               disabled={!connected || session.state === "stopping"}
               onClick={() => void action("session.cancel")}
             >
-              <span className="size-2.5 rounded-xs bg-current" />
+              <span className="agent-composer-stop-glyph rounded-xs bg-current" />
             </Button>
           )}
           {(!busy || starting || session.capabilities.supportsQueue) && (
             <Button
               size="icon-sm"
-              className="rounded-full"
+              className="rounded-full agent-composer-action-btn"
               title={sendLabel}
               aria-label={sendLabel}
               disabled={
@@ -1408,12 +1450,12 @@ export function AgentComposer({ session }: { session: SessionView }) {
               }
               onClick={() => void send(false)}
             >
-              <HugeiconsIcon icon={ArrowUp01Icon} size={16} />
+              <HugeiconsIcon icon={ArrowUp01Icon} size={15} />
             </Button>
           )}
         </div>
       </div>
-      {!chatMode && (
+      {!chatMode && !compact && (
         <BranchDropdown
           cwd={cwd}
           harnessId={session.harnessId}

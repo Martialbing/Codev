@@ -20,7 +20,7 @@ pub struct RemoteConfig {
     pub port: u16,
     #[serde(default = "default_bind_mode")]
     pub bind_mode: String,
-    #[serde(default)]
+    #[serde(default = "default_tailscale_sso")]
     pub tailscale_sso: bool,
 }
 
@@ -32,13 +32,17 @@ fn default_bind_mode() -> String {
     BIND_MODE_TAILSCALE.to_string()
 }
 
+fn default_tailscale_sso() -> bool {
+    true
+}
+
 impl Default for RemoteConfig {
     fn default() -> Self {
         Self {
             auto_start: false,
             port: DEFAULT_REMOTE_PORT,
             bind_mode: BIND_MODE_TAILSCALE.to_string(),
-            tailscale_sso: false,
+            tailscale_sso: true,
         }
     }
 }
@@ -133,6 +137,18 @@ impl Host {
         let token = secret();
         let device_id = new_id();
         lock(&self.store).add_device(&device_id, trimmed, &hash(&token))?;
+        self.emit_devices_changed();
+        Ok((device_id, token))
+    }
+    pub fn issue_or_rotate_tailscale_device_token(&self, name: &str) -> Result<(String, String), String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 80 {
+            return Err("设备名称需在 1–80 个字符之间".into());
+        }
+        let token = secret();
+        let new_device_id = new_id();
+        let device_id =
+            lock(&self.store).upsert_tailscale_device(&new_device_id, trimmed, &hash(&token))?;
         self.emit_devices_changed();
         Ok((device_id, token))
     }

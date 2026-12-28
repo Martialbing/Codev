@@ -3,6 +3,7 @@ import type {
   ConnectionOptions,
   Harness,
   HostOperation,
+  OrchestrationSettings,
   PiPathAttachment,
   SessionReference,
   SessionSummary,
@@ -41,9 +42,16 @@ export type AgentState = {
   inflightPrompts: Record<string, number>;
   browserEnabled: boolean;
   setBrowserEnabled: (enabled: boolean) => void;
+  orchestrationSettings: OrchestrationSettings;
+  setOrchestrationSettings: (
+    next: Partial<OrchestrationSettings>,
+  ) => Promise<void>;
+  promoteSubagent: (id: string) => Promise<void>;
   quickHarnesses: string[];
   projectHarnesses: Record<string, string[]>;
   unread: string[];
+  needsAttentionCount: number;
+  attentionPrefs: import("@/shared/host-rpc").AttentionPrefs;
   initDesktop: () => Promise<void>;
   connectRemote: (options: ConnectionOptions) => void;
   select: (id: string, viewport?: number) => Promise<void>;

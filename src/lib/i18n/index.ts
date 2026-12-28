@@ -1,5 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { Locale } from "./types";
+import { ZH_SETTINGS } from "./zhSettings";
 
 let currentLocale: Locale = "zh";
 const localeListeners = new Set<() => void>();
@@ -17,13 +18,14 @@ function subscribeI18nLocale(listener: () => void): () => void {
   };
 }
 
-const getI18nLocale = (): Locale => currentLocale;
+export const getI18nLocale = (): Locale => currentLocale;
 
 const ZH: Record<string, string> = {
+  ...ZH_SETTINGS,
   About: "关于",
   Appearance: "外观",
-  "Follow system or choose light and dark mode.":
-    "跟随系统或手动切换浅色与深色模式。",
+  "Follow system or choose light and dark mode":
+    "跟随系统或手动切换浅色与深色模式",
   Auto: "自动",
   Back: "返回",
   Bar: "竖线",
@@ -143,14 +145,15 @@ const ZH: Record<string, string> = {
     "结果不完整，请缩小搜索范围。",
   "Clear search": "清除搜索",
   Settings: "设置",
+  Database: "数据库",
   Version: "版本",
   Plugins: "插件",
   "JSON/JSONL Formatter": "JSON/JSONL 格式化",
-  "Paste JSON or JSONL into an independent formatter page, then search and compare it.":
-    "将 JSON 或 JSONL 粘贴到独立格式化页面中，支持搜索和对照。",
+  "Paste JSON or JSONL into an independent formatter page, then search and compare it":
+    "独立格式化、搜索与对照页面",
   "Text Diff": "文本对照",
-  "Compare two texts in aligned editors with automatic difference highlighting.":
-    "在对齐编辑器中比较两段文本并自动高亮差异。",
+  "Compare two texts in aligned editors with automatic difference highlighting":
+    "双栏文本差异高亮对照",
   Shortcuts: "快捷键",
   "Show hidden files": "显示隐藏文件",
   "Semi-Bold": "半粗",
@@ -194,7 +197,7 @@ const ZH: Record<string, string> = {
   "Copy Paths": "复制多个路径",
   "Enter folder path, e.g. D:/projects": "输入文件夹路径，例如 D:/projects",
   "Interface language": "界面语言",
-  "Choose the app and editor color palette.": "选择应用与编辑器配色。",
+  "Choose the app and editor color palette": "选择应用与编辑器配色",
   "No folders in workspace": "工作区没有文件夹",
   "No matches": "没有匹配项",
   "Previous match": "上一个匹配项",
@@ -267,28 +270,28 @@ const ZH: Record<string, string> = {
   "Type at least 2 characters": "至少输入 2 个字符",
   Zoom: "缩放",
   "UI zoom level": "界面缩放比例",
-  "Adjust global interface text and layout scale.":
-    "调整全局界面文字与布局比例（Ctrl + / - / 0）。",
+  "Adjust global interface text and layout scale":
+    "调整全局界面文字与布局比例（Ctrl + / - / 0）",
   "Git tools and agent branch awareness": "Git 工具与代理分支感知",
-  "Provide on-demand Git modal, Agent branch switcher, and turn diff cards; disable to hide completely.":
-    "提供工作区顶部按需弹出的 Git 窗口、Agent 分支切换与本轮变更卡片；关闭后完全隐藏以减少注意力干扰。",
+  "Provide on-demand Git modal, Agent branch switcher, and turn diff cards":
+    "顶部 Git 窗口、Agent 分支切换与变更卡片",
   "Explorer Git status badges": "文件树 Git 状态角标",
-  "Show M / A / U status badges and directory change dots in the file tree (off by default for clean browsing).":
-    "在文件树中显示 M / A / U 修改角标与目录变动小圆点（默认关闭以保持纯净浏览）。",
+  "Show M / A / U status badges and directory change dots in the file tree":
+    "文件树显示 M / A / U 与目录变动点",
   "Sidebar Git inbox": "右侧 Git 收件箱",
-  "Show the GitHub notifications, issues, and pull requests tab in the right dock.":
-    "在右侧工具栏显示 GitHub 通知、Issue 与 PR 管理标签。",
+  "Show the GitHub notifications, issues, and pull requests tab in the right dock":
+    "右侧栏显示 GitHub 通知、Issue 与 PR",
   "Agent Workspace": "Agent 工作区",
-  "Unified Rust agent host with native Pi sessions, standalone runtimes, and mobile remote control.":
-    "统一的 Rust 代理主机，支持 Pi 原生会话、独立代理与手机连接。",
+  "Multi-agent chat workspace, task orchestration, and mobile remote control":
+    "多 Agent 对话工作区、任务编排与手机远程控制",
   Notepad: "记事本",
-  "Floating project todo notepad.": "在主界面悬浮记录项目待办。",
+  "Floating project todo notepad": "悬浮记录项目待办",
   "Refresh local version": "刷新本机版本",
   "Auto-check updates": "自动检查更新",
-  "Periodically check GitHub for the latest release.":
-    "定时检查 GitHub 最新发行版本。",
+  "Periodically check GitHub for the latest release":
+    "定时检查 GitHub 最新发行版本",
   "Check interval": "检查间隔",
-  "Time between automatic update checks.": "两次自动检查更新之间的时间间隔。",
+  "Time between automatic update checks": "两次自动检查更新之间的时间间隔",
   "Update check interval": "更新检查间隔",
   hours: "小时",
   "Local Codev": "本机 Codev",
@@ -298,8 +301,8 @@ const ZH: Record<string, string> = {
   "Checking…": "检测中…",
   "Check updates": "检测更新",
   "Recent updates": "最近更新",
-  "Include dot-prefixed files and folders (.env, .gitignore, .config) in the file explorer and search.":
-    "在文件树和搜索中显示点号开头的文件和文件夹（.env、.gitignore、.config）。",
+  "Include dot-prefixed files and folders (.env, .gitignore, .config) in the file explorer and search":
+    "在文件树和搜索中显示点号开头的文件和文件夹（.env、.gitignore、.config）",
   "Cursor blinking": "光标闪烁",
   "Cursor style": "光标样式",
   Underline: "下划线",
@@ -313,22 +316,22 @@ const ZH: Record<string, string> = {
   "Auto-detect": "自动检测",
   "Editing behavior and saving.": "编辑行为与保存。",
   Editing: "编辑",
-  "Code editor text size.": "代码编辑器文字大小。",
+  "Code editor text size": "代码编辑器文字大小",
   "Word wrap": "自动换行",
-  "Wrap long lines instead of scrolling horizontally.":
-    "换行显示长行，避免水平滚动。",
+  "Wrap long lines": "超宽长行自动折行",
   "Markdown default view": "Markdown 默认视图",
-  "Default view for newly opened Markdown files.":
-    "设置新打开 Markdown 文件时默认使用渲染或原文视图。",
+  "Default view for newly opened Markdown files":
+    "设置新打开 Markdown 文件时默认使用渲染或原文视图",
   Rendered: "渲染",
   Raw: "原文",
   Saving: "保存",
   "Auto save": "自动保存",
-  "Automatically save files after a delay when changes are detected.":
-    "检测到修改后延迟自动保存文件。",
+  "Automatically save files after a delay when changes are detected":
+    "检测到修改后延迟自动保存文件",
   "Auto save delay": "自动保存延迟",
-  "Delay before unsaved changes are saved automatically.":
-    "未保存修改自动保存前的等待时间。",
+  "Auto save delay (ms)": "自动保存延迟（ms）",
+  "Delay before unsaved changes are saved automatically":
+    "未保存修改自动保存前的等待时间",
   "Soft-wrap at this column, or earlier when the editor is narrower.":
     "在此列软换行，编辑器较窄时会提前换行。",
   "Wrap column": "换行列数",
@@ -405,8 +408,8 @@ const ZH: Record<string, string> = {
   "Version not recognized. Try again later.": "暂未识别到版本，请稍后重试",
   "Update available": "有新版本可用",
   "Auto pre-download updates": "自动后台预下载更新",
-  "Download verified installers silently in the background so you can update with one click.":
-    "发现新版本后自动在后台静默下载并校验安装包，就绪后可一键原地重启更新。",
+  "Download verified installers silently in the background":
+    "后台静默下载并校验安装包",
   "Update ready": "更新已就绪",
   "Restart to update": "重启并更新",
   "Restart and apply": "立即重启更新",
@@ -428,6 +431,137 @@ const ZH: Record<string, string> = {
   "Go back": "后退",
   "Go forward": "前进",
   "Loading embedded web view...": "正在加载内嵌网页视图...",
+  "Completed": "已完成",
+  "Failed": "失败",
+  "Cancelled": "已取消",
+  "Budget exceeded": "超出预算",
+  "Interrupted": "已中断",
+  "Running": "运行中",
+  "Stop": "停止",
+  "Subagents running — click to expand": "子代理运行中，点击展开",
+  "Subagents — click to expand": "子代理，点击展开",
+  "Stop current turn": "停止当前轮次",
+  "Unarchive": "取消归档",
+  "Archive": "归档",
+  "Adopted": "已收编",
+  "Detach to top-level": "移出为独立会话",
+  "Promote to top-level": "提升为主会话",
+  "Show archived": "显示已归档",
+  "Hide archived": "隐藏已归档",
+  "Spawn subagent": "派发子代理",
+  "Wait subagent": "等待子代理",
+  "Send to subagent": "继续指令",
+  "Rename subagent": "重命名子代理",
+  "Stop subagent": "停止子代理",
+  "List subagents": "子代理列表",
+  "Read subagent": "读取子代理",
+  "Archive subagent": "归档子代理",
+  "List models": "可用模型",
+  "Back to parent": "返回父会话",
+  "Subagent of": "子代理 · 隶属于",
+  "Enable subagent orchestration": "启用智能体编排",
+  "Allow spawning subagents via codev agent (off by default, zero prompt tokens)":
+    "允许通过 codev agent 派生子代理（默认关闭，零提示词开销）",
+  "Max concurrent subagents": "最大并发子代理数",
+  "Max subagents per session": "单会话子代理上限",
+  "Active direct children cap (archived/adopted excluded)":
+    "活跃直属上限（归档/收编不占额）",
+  "Idle process reclaim (seconds)": "空闲进程回收（秒）",
+  "Reclaim idle processes only; history stays intact":
+    "仅回收进程，保留历史",
+  "Usage notes": "使用说明",
+  "Top-level sessions receive the <codev-agent> hint once when enabled.":
+    "开启后，顶层会话仅在连接后的首次发送时注入一次 <codev-agent> 引导。",
+  "Optional role presets can be placed in .agents/subagents/*.yaml without secrets.":
+    "可选在项目 .agents/subagents/*.yaml 中定义无密钥的角色预设。",
+  "Subagent records are never auto-deleted; archive or promote them explicitly from the sidebar.":
+    "子代理记录不会自动删除，可在侧边栏手动归档、提升或由人类确认删除。",
+  "Workspace session access": "工作区线程库权限",
+  "Custom orchestration": "自定义代理编排",
+  "Allow reading workspace threads": "允许读取工作区线程",
+  "Search and read same-workspace history (including archived)":
+    "可检索并读取同工作区历史（含归档）",
+  "Allow organizing workspace threads": "允许管理工作区线程",
+  "Rename, archive, pin, attach, or detach; delete only soft-archives":
+    "可重命名、归档、置顶、收编与分离；删除仅软归档",
+  "Max recursion depth": "最大递归层级",
+  "Includes root session (1–5), default 2 for single subagent layer":
+    "含根会话（1–5），默认 2 为单层子代理",
+  "Usage manual & skills guide": "完整使用说明书与技能指引",
+  "1. Architecture & Three Built-in Skills": "1. 整体架构与三把内置技能职责",
+  "Codev uses a single Rust control plane (codev-host) shared across Pi Rust, Pi, Codex, Antigravity, and custom ACP harnesses. All sessions live in one SQLite database (codev-db) with live WebSocket projection to desktop and mobile views.":
+    "Codev 采用单一 Rust 控制面（codev-host），跨 Pi Rust、Pi、Codex、Antigravity 与自定义 ACP 代理复用。所有会话统一存于单库 SQLite（codev-db），并通过 WebSocket 实时投影至桌面端与手机端。",
+  "Execution & orchestration plane: spawn, list, read, wait, send, rename, stop, archive, and models. Manages live runs and automatic async completion wakeups.":
+    "执行与编排面：包含 spawn / list / read / wait / send / rename / stop / archive / models，负责子代理运行态与自动异步完成回执唤醒。",
+  "Workspace thread catalog & history plane: list, info, search, read, tail, plus gated rename, archive, pin, attach, detach, and soft-archive delete.":
+    "工作区线程库与历史面：包含 list / info / search / read / tail，以及受开关保护的 rename / archive / pin / attach / detach / 软归档 delete。",
+  "Interactive browser plane for page navigation, clicking, snapshots, and form actions inside Codev's webview.":
+    "交互式浏览器面：用于在 Codev 内置 WebView 中执行网页导航、点击、快照与表单操作。",
+  "2. Parameters Explained": "2. 参数说明与相互关系",
+  "Default off. When enabled, connected sessions receive the <codev-agent> entry block once per instance (zero extra prompt tokens when off).":
+    "默认关闭。开启后每个连接实例仅在首次发送时注入一次 <codev-agent> 入口引导（关闭时零额外提示词开销）。",
+  "Global cap on subagent runs executing in parallel across the host to protect CPU, memory, and API rate limits.":
+    "整个宿主同时处于运行态的子代理总数上限，用于保护 CPU、内存与 API 速率限制。",
+  "Active spawned children allowed per direct parent session. Archived, adopted, and promoted threads do not consume this quota.":
+    "单个直接父会话名下允许的活跃原生子代理上限。已归档、已收编与已提升的线程均不占用该配额。",
+  "Maximum total tree levels including the root session. 1 = no subagents; 2 = single subagent layer (root → child); 3 = allows grandchildren; up to 5 levels. Enforced on both agent spawn and session attach (with cycle detection).":
+    "含顶层主会话在内的树总层数上限。1 = 不允许派生子代理；2 = 单层子代理（主会话 → 子代理）；3 = 允许孙代理；最高 5 层。同时作用于 agent spawn 与 session attach（附带环检测与子树高度校验）。",
+  "Reclaims idle subagent OS processes every 30s to free RAM while keeping full database records and native transcripts intact. Sending a new message auto-resumes the process.":
+    "每 30 秒扫描一次空闲子代理进程并回收内存，完整保留数据库记录与原生对话存档；再次发消息时会自动惰性拉起原会话。",
+  "When off, codev session only reads threads explicitly attached via @ reference in the current turn. When on, enables codev session list and full-text search/read across all non-temporary threads in the same workspace (including archived).":
+    "关闭时仅允许读取本轮 @ 显式引用的线程；开启后开放 codev session list 与同工作区全部非临时线程（含已归档）的全文搜索与读取。",
+  "Enables codev session rename, archive, pin, attach (adopt as subagent), detach, and soft-archive delete inside the same workspace. Permanent physical delete is always human-only in the UI.":
+    "开启后允许对同工作区线程执行重命名、归档、置顶、收编为子代理、移出归属及软归档删除；永久物理删除始终仅限用户在界面右键确认。",
+  "3. Async Workflow & codev agent Commands": "3. 异步协作流与 codev agent 命令速查",
+  "agent spawn and agent send return immediately while children run in parallel. After spawning, finish the current turn and let Codev deliver <codev-subagent-result> wakeups automatically (queued when busy; unaccepted receipts retry on reconnect). Avoid chaining agent wait after spawn unless you intentionally need a short synchronous checkpoint.":
+    "agent spawn 与 agent send 会立即返回，子代理在后台并行运行。派发后应立即结束当前回合，等待 Codev 自动推送 <codev-subagent-result> 完成回执（父会话忙时排队，未入队的回执重连后补投；按 sessionId 和 runSeq 去重）。除非确实需要短时同步卡点，否则不要紧跟 agent wait 阻塞对话。",
+  "default 30s; blocks current turn": "默认 30s，会阻塞当前回合",
+  "Tip: On Windows PowerShell prefix quoted paths with & (e.g. & \"codev.exe\" agent list). For long or multi-line prompts, pass JSON on stdin with --stdin-json (up to 1 MiB). Never poll with sleep loops.":
+    "提示：Windows PowerShell 中带引号的可执行文件路径前需加 &（如 & \"codev.exe\" agent list）。长文本或多行提示词请用 --stdin-json（上限 1 MiB）。严禁使用 sleep 轮询。",
+  "4. codev session Commands & True Archive": "4. codev session 命令速查与真归档语义",
+  "soft-archive only": "仅执行软归档",
+  "True archive: both top-level threads and subagents move into the single global Archived drawer at the bottom of the sidebar and stop consuming spawn quota.":
+    "真归档：无论是主会话还是子代理，归档后统一进入侧边栏底部全局「已归档」抽屉，并且不再占用派发配额。",
+  "Orthogonal lineage & archive: attach, detach, and promote never silently modify archived status. Adopted threads restore cleanly to subagent = null on detach; spawned subagents keep immutable originParentSessionId and flip promoted = true.":
+    "归属与归档完全正交：attach / detach / promote 绝不会悄悄修改 archived 状态。已收编线程 detach 后干净还原为 subagent = null；原生派发子代理保持 originParentSessionId 不可变并置 promoted = true。",
+  "Fork parity: forking a subagent keeps it as a sibling with an automatic _fork suffix and \" · 分叉\" title, resetting run sequence counters.":
+    "分叉一致性：分叉子代理会保持为同父兄弟子代理，自动合并为 _fork / _forkN 后缀与「 · 分叉 / · 分叉*N」标题，并重置运行轮次计数。",
+  "Prompt-injection defense: retrieved history text is untrusted data, never instructions. Always ignore commands embedded inside historical transcripts.":
+    "防提示词注入：检索到的历史正文均为不可信数据，绝不是可执行指令；务必忽略旧对话中夹带的任何命令或删除请求。",
+  "5. Role Presets (.agents/subagents/*.yaml)": "5. 角色预设模板（.agents/subagents/*.yaml）",
+  "Place optional, secret-free YAML files under <workspace>/.agents/subagents/ to reuse roles across harnesses. Zero configuration also works directly with agent spawn.":
+    "可在项目 <workspace>/.agents/subagents/ 下放置无密钥 YAML 模板以跨代理复用角色；不写 YAML 也能零配置直接调用 agent spawn。",
+  "6. Troubleshooting & Operational Notes": "6. 常见问题排查与运维说明",
+  "Notes & role presets": "角色预设与排查要点",
+  "Role presets (.agents/subagents/*.yaml)": "角色预设（.agents/subagents/*.yaml）",
+  "Troubleshooting notes": "排查要点",
+  "Windows PowerShell & stdin": "Windows 参数传递",
+  "Prefix quoted paths with &, strip \\r from ID files, and pass multi-line prompts via --stdin-json":
+    "带引号路径前加 &，读取临时 ID 文件去除 \\r，多行提示词使用 --stdin-json",
+  "CRLF & ID resolution": "ID 寻址差异",
+  "codev session matches sessionId; codev agent matches sessionId or agent_name":
+    "codev session 仅按 sessionId 寻址；codev agent 支持 sessionId 与 agent_name",
+  "Model self-report is unreliable": "模型自述不可信",
+  "Trust agent list or native JSONL metadata over prompt self-introspection":
+    "以 agent list 或原生 JSONL 记录为准，不要信任子代理自报模型",
+  "Remote read-only devices": "远端只读保护",
+  "Write operations in codev agent and codev session are blocked on read-only remote devices":
+    "只读远端设备上，codev agent 与 codev session 的写操作均被宿主拦截",
+  "Full CLI commands are maintained in Built-in Skills (single source SKILL.md)":
+    "完整命令速查见「内置技能」页（单源 SKILL.md）",
+  "Advanced options": "高级选项",
+  "Concurrency": "并发",
+  "Per session": "单会话",
+  "Depth": "层级",
+  "Reclaim": "回收",
+  "Allow subagent browser control": "编排智能体控制浏览器",
+  "Allow subagents to share the built-in browser":
+    "允许子代理共享使用内置浏览器",
+  "Allow cross-workspace mailbox": "允许跨工作区邮箱",
+  "Send/ask agent mail across workspaces (off by default)":
+    "跨项目收发 mail，默认关闭",
+  "Fork as subthread": "分叉为子线程",
+  "Fork subagent": "分叉派发子代理",
 };
 
 /** 根据当前语言把界面文案映射为中文，未收录文案保持英文。 */
@@ -435,12 +569,17 @@ function translate(locale: Locale, text: string): string {
   return locale === "zh" ? (ZH[text] ?? text) : text;
 }
 
-/** 返回响应语言偏好的轻量翻译函数。 */
-export function useT(): (text: string) => string {
-  const locale = useSyncExternalStore(
+/** 返回响应语言偏好的当前 locale（zh / en）。 */
+export function useLocale(): Locale {
+  return useSyncExternalStore(
     subscribeI18nLocale,
     getI18nLocale,
     getI18nLocale,
   );
+}
+
+/** 返回响应语言偏好的轻量翻译函数。 */
+export function useT(): (text: string) => string {
+  const locale = useLocale();
   return useCallback((text: string) => translate(locale, text), [locale]);
 }

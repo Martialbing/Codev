@@ -235,7 +235,11 @@ export function NotepadPanel({
   }, [projects, viewMode, markdownDirty]);
 
   if (error && !ready)
-    return <button onClick={notepadSync.reload}>{error} · 重试</button>;
+    return (
+      <button type="button" onClick={notepadSync.reload}>
+        {error} · 重试
+      </button>
+    );
   if (!ready)
     return <p className="text-xs text-muted-foreground">正在读取记事本…</p>;
   return (
@@ -252,6 +256,7 @@ export function NotepadPanel({
     >
       {error && (
         <button
+          type="button"
           className="text-xs text-destructive"
           onClick={notepadSync.reload}
         >
@@ -395,7 +400,10 @@ export function NotepadPanel({
         {viewMode === "todo" ? (
           <>
             {searchOpen ? (
-              <div className="mt-1.5 flex shrink-0 items-center gap-1 rounded border border-border/70 bg-background/40 px-1.5 py-0.5">
+              <div
+                data-glass-input=""
+                className="mt-1.5 flex shrink-0 items-center gap-1 rounded border border-border/70 bg-background/40 px-1.5 py-0.5"
+              >
                 <HugeiconsIcon
                   icon={Search01Icon}
                   size={11}
@@ -446,7 +454,7 @@ export function NotepadPanel({
                   singleLine
                   maxHeight={88}
                   value={draft}
-                  placeholder="速记到 tmp（Enter 提交，支持粘贴多行 - [ ] 清单）"
+                  placeholder="速记到 tmp…"
                   onChange={setDraft}
                   onConfirm={() => submitInbox()}
                   onMultiPaste={(entries) => {
@@ -461,6 +469,7 @@ export function NotepadPanel({
         ) : viewMode === "markdown" ? (
           <div className="mt-1.5 flex min-h-0 flex-1 flex-col gap-1.5">
             <textarea
+              data-slot="textarea"
               data-note-markdown=""
               value={markdownDraft}
               spellCheck={false}
@@ -481,7 +490,7 @@ export function NotepadPanel({
             <div className="flex shrink-0 items-center justify-between gap-1.5">
               <span className="text-[10px] text-muted-foreground">
                 {markdownDirty
-                  ? "有未同步修改（切回阅读视图自动保存）"
+                  ? "未保存（切回视图自动同步）"
                   : error
                     ? "未同步"
                     : saving

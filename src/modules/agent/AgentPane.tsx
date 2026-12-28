@@ -11,9 +11,17 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { isTauri } from "@/shared/ipc";
+import {
+  isTauri,
+  openAgentSettingsWindow,
+  openAgentUsageWindow,
+  openBotWorkspaceWindow,
+} from "@/shared/ipc";
+import { BotWorkspaceView } from "./bot/BotWorkspaceView";
+import { countNeedsYou, subscribeBotStorageSync, useBotStore } from "./bot/store";
 import { useShallow } from "zustand/react/shallow";
 import { HugeiconsIcon } from "@hugeicons/react";
+import BotIcon from "@hugeicons/core-free-icons/BotIcon";
 import Settings01Icon from "@hugeicons/core-free-icons/Settings01Icon";
 import SidebarRight01Icon from "@hugeicons/core-free-icons/SidebarRight01Icon";
 import Maximize01Icon from "@hugeicons/core-free-icons/Maximize01Icon";
@@ -22,6 +30,18 @@ import Analytics01Icon from "@hugeicons/core-free-icons/Analytics01Icon";
 import GridViewIcon from "@hugeicons/core-free-icons/GridViewIcon";
 import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import { Button } from "@/components/ui/button";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { ViewportCount, ViewportSlotActions } from "@/components/ViewportCount";
 import { ResizableViewportGrid } from "@/components/ResizableViewportGrid";
@@ -29,11 +49,10 @@ import { AgentSidebar } from "./AgentSidebar";
 import { AgentTranscript } from "./AgentTranscript";
 import { AgentComposer } from "./AgentComposer";
 import { AgentSettings } from "./AgentSettings";
+import type { AgentSettingsPanelId } from "./AgentSettingsNavigation";
 import { UsageDialog } from "./UsageDialog";
 import {
-  canAcceptViewportSlot,
   focusAgentSession,
-  MAX_AGENT_VIEWPORTS,
   notifyAgent,
   useAgentStore,
 } from "./store";
@@ -44,6 +63,7 @@ import {
 import { useNativeAgentDrop } from "./drop";
 import { isBusy, isChatWorkspace, type SessionView } from "./types";
 import "./agent.css";
+import { HOST_OPS } from "@/shared/host-rpc";
 
 function Conversation({
   id,
@@ -52,6 +72,7 @@ function Conversation({
   onFork,
   searchOpen,
   onCloseSearch,
+  touchCompact = false,
 }: {
   id: string;
   onOpenFile?: (path: string) => void;
@@ -63,6 +84,7 @@ function Conversation({
   onFork?: (entryId: string) => void;
   searchOpen: boolean;
   onCloseSearch: () => void;
+  touchCompact?: boolean;
 }) {
   const view = useAgentStore((s) => s.views[id]);
   const summary = useAgentStore((s) => s.sessions[id]);
@@ -91,7 +113,7 @@ function Conversation({
         searchOpen={searchOpen}
         onCloseSearch={onCloseSearch}
       />
-      <AgentComposer session={view} />
+      <AgentComposer session={view} touchCompact={touchCompact} />
     </>
   );
 }
@@ -165,13 +187,63 @@ export function AgentPane({
       ),
     ),
   );
-  const [settings, setSettings] = useState<"pi" | "pi-rust" | null>(null);
-  const [usage, setUsage] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [creating, setCreating] = useState(false);
-  const [welcomeDismissed, setWelcomeDismissed] = useState(
-    () => readNullableString(STORAGE_KEYS.agentWelcomeDismissed) === "1",
+  const [settings, setSettings] = useState<AgentSettingsPanelId | null>(null);
+  const openSettingsPanel = useCallback(
+    (panel: AgentSettingsPanelId) => {
+      if (isTauri()) {
+        void openAgentSettingsWindow(panel).catch((error) => {
+          useAgentStore.getState().report(error);
+        });
+        return;
+      }
+      setSettings(panel);
+    },
+    [],
   );
+  const openUsageWindow = useCallback(() => {
+    if (isTauri()) {
+      void openAgentUsageWindow().catch((error) => {
+        useAgentStore.getState().report(error);
+      });
+      return;
+    }
+    setUsage(true);
+  }, []);
+  const openBotWorkspace = useCallback(() => {
+    if (isTauri()) {
+      void openBotWorkspaceWindow().catch((error) => {
+        useAgentStore.getState().report(error);
+      });
+      return;
+    }
+    setBotDialogOpen(true);
+  }, []);
+  const [usage, setUsage] = useState(false);
+  const [botDialogOpen, setBotDialogOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const botEnabled = useBotStore((s) => s.botConfig.enabled);
+  const botOrbVisible = useBotStore((s) => s.botConfig.orbVisible);
+  const botNeedsYouCount = useBotStore((s) => countNeedsYou(s.inbox));
+  const pendingOpenBotSettings = useBotStore((s) => s.pendingOpenSettings);
+  const consumeOpenBotSettings = useBotStore((s) => s.consumeOpenSettings);
+  const syncWorkspaceTitles = useBotStore((s) => s.syncWorkspaceTitles);
+  useEffect(() => {
+    if (!botEnabled || botOrbVisible) setBotDialogOpen(false);
+  }, [botEnabled, botOrbVisible]);
+  useEffect(() => {
+    if (mobile || isTauri()) return;
+    return subscribeBotStorageSync();
+  }, [mobile]);
+  useEffect(() => {
+    if (mobile || !pendingOpenBotSettings) return;
+    openSettingsPanel("bot");
+    consumeOpenBotSettings();
+  }, [mobile, pendingOpenBotSettings, consumeOpenBotSettings, openSettingsPanel]);
+  useEffect(() => {
+    if (state.workspaces.length === 0) return;
+    syncWorkspaceTitles(state.workspaces);
+  }, [state.workspaces, syncWorkspaceTitles]);
+  const [creating, setCreating] = useState(false);
   const [renamingSlot, setRenamingSlot] = useState<string | null>(null);
   const [slotTitle, setSlotTitle] = useState("");
   const [width, setWidth] = useState(800);
@@ -486,13 +558,51 @@ export function AgentPane({
             plusLabel="增加视口"
           />
         )}
+        {!mobile && botEnabled && !botOrbVisible && (
+          <ContextMenu>
+            <ContextMenuTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="relative"
+                title={
+                  botNeedsYouCount > 0
+                    ? `Bot 管家（${botNeedsYouCount} 项待拍板）`
+                    : "Bot 管家"
+                }
+                aria-label="Bot 管家"
+                onClick={openBotWorkspace}
+              >
+                <HugeiconsIcon icon={BotIcon} size={16} />
+                {botNeedsYouCount > 0 && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-1 right-1 size-1.5 rounded-full bg-amber-500"
+                  />
+                )}
+              </Button>
+            </ContextMenuTrigger>
+            <ContextMenuContent>
+              <ContextMenuItem
+                onSelect={() => {
+                  useBotStore.getState().updateBotConfig({ orbVisible: true });
+                }}
+              >
+                显示桌面悬浮窗
+              </ContextMenuItem>
+              <ContextMenuItem onSelect={() => openSettingsPanel("bot")}>
+                Bot 管家设置…
+              </ContextMenuItem>
+            </ContextMenuContent>
+          </ContextMenu>
+        )}
         {!mobile && (
           <Button
             variant="ghost"
             size="icon-sm"
             title="用量统计"
             aria-label="用量统计"
-            onClick={() => setUsage(true)}
+            onClick={openUsageWindow}
           >
             <HugeiconsIcon icon={Analytics01Icon} size={16} />
           </Button>
@@ -503,7 +613,7 @@ export function AgentPane({
             size="icon-sm"
             title="代理命令、环境诊断、语音、远程连接与浏览器设置"
             aria-label="代理与手机设置"
-            onClick={() => setSettings("pi")}
+            onClick={() => openSettingsPanel("pi")}
           >
             <HugeiconsIcon icon={Settings01Icon} size={16} />
           </Button>
@@ -519,33 +629,15 @@ export function AgentPane({
         </Button>
       </header>
       {!mobile && <UsageDialog open={usage} onClose={() => setUsage(false)} />}
-      {!mobile && !welcomeDismissed && (
-        <div className="agent-welcome-tip" role="note">
-          <span>
-            提示：在项目上选择代理即可新建会话。输入框支持拖放图片/文件与{" "}
-            <code>Ctrl+F</code> 搜索。
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              setWelcomeDismissed(true);
-              writeString(STORAGE_KEYS.agentWelcomeDismissed, "1");
-            }}
-          >
-            知道了
-          </button>
-        </div>
-      )}
       <div
         className={`agent-body ${dockSide === "left" ? "is-dock-left" : ""}`}
       >
-        <main className="agent-main">
+        <main className="agent-main relative">
           {!state.selected &&
           !state.slots.some(Boolean) &&
           state.slots.length === 1 ? (
             <div className="agent-empty">
               <h2>从一个任务开始</h2>
-              <p>选择工作目录和代理，在统一工作区中创建或恢复会话。</p>
               {!mobile && (
                 <div className="flex flex-wrap justify-center gap-2">
                   <Button
@@ -619,7 +711,7 @@ export function AgentPane({
                                 setRenamingSlot(null);
                                 if (title && title !== summary.title)
                                   void state
-                                    .command("session.rename", { title }, id)
+                                    .command(HOST_OPS.sessionRename, { title }, id)
                                     .catch(report);
                               }}
                               onKeyDown={(e) => {
@@ -718,21 +810,15 @@ export function AgentPane({
                     {summary ? (
                       <Conversation
                         id={id}
+                        touchCompact={mobile}
                         searchOpen={searchOpen && state.selected === id}
                         onCloseSearch={() => setSearchOpen(false)}
                         onOpenFile={onOpenFile}
                         onOpenDiff={onOpenDiff}
                         onFork={(entryId) => {
-                          if (!canAcceptViewportSlot(state.slots)) {
-                            notifyAgent(
-                              `最多支持 ${MAX_AGENT_VIEWPORTS} 个视口，请先清空或关闭一个视口后再分叉`,
-                              "info",
-                            );
-                            return;
-                          }
                           void state
                             .command<SessionView>(
-                              "session.fork",
+                              HOST_OPS.sessionFork,
                               { entryId },
                               id,
                             )
@@ -744,7 +830,7 @@ export function AgentPane({
                                 },
                                 views: { ...current.views, [view.id]: view },
                               }));
-                              return state.select(view.id);
+                              notifyAgent(`已分叉：${view.title}`, "info");
                             })
                             .catch(report);
                         }}
@@ -926,7 +1012,7 @@ export function AgentPane({
               style={mobile ? undefined : { width: sidebarWidth }}
             >
               <AgentSidebar
-                onPiRustSettings={() => setSettings("pi-rust")}
+                onPiRustSettings={() => openSettingsPanel("pi-rust")}
                 onAdd={() => void addDirectory().catch(report)}
                 onSelect={mobile ? () => setSidebar(false) : undefined}
                 onViewportHover={state.slots.length > 1 ? setHover : undefined}
@@ -939,11 +1025,40 @@ export function AgentPane({
           </>
         )}
       </div>
+      {!mobile && botEnabled && !botOrbVisible && (
+        <Dialog open={botDialogOpen} onOpenChange={setBotDialogOpen}>
+          <DialogContent
+            draggable
+            showCloseButton={false}
+            className="h-[min(640px,84dvh)] w-[min(820px,calc(100vw-2rem))] gap-0 overflow-hidden rounded-xl p-0 sm:max-w-none"
+          >
+            <DialogTitle className="sr-only">Bot 管家</DialogTitle>
+            <DialogDescription className="sr-only">
+              Bot 管家工作台
+            </DialogDescription>
+            <BotWorkspaceView
+              mode="dialog"
+              onClose={() => setBotDialogOpen(false)}
+              onOpenSettings={() => {
+                setBotDialogOpen(false);
+                openSettingsPanel("bot");
+              }}
+              onOpenFile={onOpenFile}
+              onJumpToSession={(sessionId) => {
+                setBotDialogOpen(false);
+                void useAgentStore.getState().select(sessionId).catch(report);
+              }}
+            />
+          </DialogContent>
+        </Dialog>
+      )}
       {!mobile && settings && (
         <AgentSettings
           open
           initialPanel={settings}
-          onClose={() => setSettings(null)}
+          onClose={() => {
+            setSettings(null);
+          }}
         />
       )}
     </section>

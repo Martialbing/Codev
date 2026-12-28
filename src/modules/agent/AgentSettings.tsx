@@ -7,19 +7,44 @@ import {
 } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { confirmDialog } from "@/lib/confirmDialog";
-import { cn } from "@/lib/utils";
-import { usePreferencesStore } from "@/modules/settings";
-import { VoiceSettingsPanel } from "@/modules/voice";
+import { useT } from "@/lib/i18n";
+import {
+  useVoiceConfig,
+  VoiceSettingsPanel,
+  type VoiceSettingsHandle,
+} from "@/modules/voice";
 import { HOST_OPS, type HostOperation, onHostEvent } from "@/shared/host-rpc";
+import { isTauri, listenTauriEvent, TAURI_EVENTS } from "@/shared/ipc";
 import {
   SettingCard,
   SettingRow,
-  SettingSectionHeader,
+  SettingSection,
 } from "@/shared/ui-primitives";
-import { useWorkspaceOrganization } from "@/shared/workspace-org";
-import { AgentSettingsNavigation, AgentSettingsTabs, HARNESS_PANELS } from "./AgentSettingsNavigation";
-import { BrowserSettingsPanel } from "./BrowserSettingsPanel";
-import { useCallback, useEffect, useState } from "react";
+import {
+  AgentSettingsNavigation,
+  type AgentSettingsPanelId,
+  AgentSettingsTabs,
+  EVOLUTION_PANELS,
+  HARNESS_PANELS,
+} from "./AgentSettingsNavigation";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import Book02Icon from "@hugeicons/core-free-icons/Book02Icon";
+import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
+import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { BrowserSettingsRow } from "./BrowserSettingsPanel";
+import { BuiltinSkillsPanel } from "./BuiltinSkillsPanel";
+import { CronSettingsCard } from "./CronSettingsCard";
+import { BotManualDialog } from "./bot/BotManualDialog";
+import { BotSettingsPanel } from "./bot/BotSettingsPanel";
+import { OrchestrationSettingsPanel } from "./OrchestrationSettingsPanel";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { toast } from "sonner";
 import {
   type CreatedDeviceToken,
@@ -41,7 +66,6 @@ import { PiAssetsPanel } from "./PiAssetsPanel";
 import { PiModelsPanel } from "./PiModelsPanel";
 import { PiRustSettingsPanel } from "./PiRustSettingsPanel";
 import {
-  matchAgentProjectColors,
   setAgentProjectColorSyncEnabled,
   useAgentProjectColorSyncEnabled,
 } from "./projectColors";
@@ -68,48 +92,51 @@ type DocsInfo = {
 };
 
 type HarnessTab = "general" | "models" | "skills" | "plugins";
-type GeneralTab = "prefs" | "voice";
-type EvolutionTab = "remote" | "browser";
 
 const HARNESS_TABS: ReadonlyArray<readonly [HarnessTab, string]> = [
-  ["models", "模型"],
-  ["general", "通用"],
-  ["skills", "技能"],
-  ["plugins", "插件"],
+  ["models", "Models"],
+  ["general", "Runtime"],
+  ["skills", "Skills"],
+  ["plugins", "Plugins"],
 ];
 
-const GENERAL_TABS: ReadonlyArray<readonly [GeneralTab, string]> = [
-  ["prefs", "偏好"],
-  ["voice", "语音"],
-];
-
-const EVOLUTION_TABS: ReadonlyArray<readonly [EvolutionTab, string]> = [
-  ["remote", "远程连接"],
-  ["browser", "浏览器"],
-];
+const ALL_PANEL_IDS = new Set<string>([
+  ...HARNESS_PANELS.map((p) => p.id),
+  ...EVOLUTION_PANELS.map((p) => p.id),
+]);
 
 export function AgentSettings({
   open,
   onClose,
   initialPanel = "pi",
+  mode = "dialog",
 }: {
   open: boolean;
   onClose: () => void;
-  initialPanel?: "pi" | "pi-rust";
+  initialPanel?: AgentSettingsPanelId;
+  mode?: "dialog" | "window";
 }) {
+  const t = useT();
+  const isWindowMode = mode === "window";
+  const connection = useAgentStore((s) => s.connection);
   const harnesses = useAgentStore((s) => s.harnesses);
   const quickHarnesses = useAgentStore((s) => s.quickHarnesses);
   const setQuickHarnesses = useAgentStore((s) => s.setQuickHarnesses);
-  const [panel, setPanel] = useState<string>(initialPanel);
+  const [panel, setPanel] = useState<AgentSettingsPanelId>(initialPanel);
   const [piTab, setPiTab] = useState<HarnessTab>("models");
-  const [generalTab, setGeneralTab] = useState<GeneralTab>("prefs");
-  const [evolutionTab, setEvolutionTab] = useState<EvolutionTab>("remote");
   const [acpTabs, setAcpTabs] = useState<Record<string, HarnessTab>>({});
   const [modelsOpened, setModelsOpened] = useState(initialPanel === "pi");
   const [modelsDirty, setModelsDirty] = useState(false);
   const [acpModelsDirty, setAcpModelsDirty] = useState(false);
-  const [voiceOpened, setVoiceOpened] = useState(false);
+  const [voiceOpened, setVoiceOpened] = useState(initialPanel === "voice");
   const [voiceDirty, setVoiceDirty] = useState(false);
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const voiceActionRef = useRef<VoiceSettingsHandle | null>(null);
+  const voiceConfig = useVoiceConfig();
+  const voiceEnabled = Boolean(
+    voiceConfig?.asr.enabled || voiceConfig?.tts.enabled,
+  );
+  const [botManualOpen, setBotManualOpen] = useState(false);
   const [settingsError, setSettingsError] = useState("");
   const [remote, setRemote] = useState<Remote>({ enabled: false });
   const [port, setPort] = useState("7331");
@@ -123,14 +150,6 @@ export function AgentSettings({
   const [antigravityAgentsDraft, setAntigravityAgentsDraft] = useState("");
   const reminderPrefs = useAgentReminderPreferences();
   const projectColorSyncEnabled = useAgentProjectColorSyncEnabled();
-  const workspaces = useAgentStore((s) => s.workspaces);
-  const explorerRoots = usePreferencesStore((s) => s.workspaceRoots);
-  const explorerOrganization = useWorkspaceOrganization();
-  const matchedProjectCount = matchAgentProjectColors(
-    workspaces,
-    explorerRoots,
-    explorerOrganization,
-  ).matchedCount;
   const [pair, setPair] = useState<Pairing | null>(null);
   const [qr, setQr] = useState("");
   const [address, setAddress] = useState("");
@@ -181,11 +200,11 @@ export function AgentSettings({
         useAgentStore.getState().command<Devices>(HOST_OPS.hostDevices),
         useAgentStore
           .getState()
-          .command<{ items?: Diagnosis[] }>("harness.diagnose"),
+          .command<{ items?: Diagnosis[] }>(HOST_OPS.harnessDiagnose),
         useAgentStore.getState().command<{
           policies?: PolicyMap;
-        }>("host.policy.get"),
-        useAgentStore.getState().command<Harness[]>("harness.list"),
+        }>(HOST_OPS.hostPolicyGet),
+        useAgentStore.getState().command<Harness[]>(HOST_OPS.harnessList),
       ]);
       useAgentStore.setState({ harnesses });
       setRemote(remote);
@@ -208,7 +227,7 @@ export function AgentSettings({
     try {
       const docs = await useAgentStore
         .getState()
-        .command<DocsInfo>("harness.docs.read");
+        .command<DocsInfo>(HOST_OPS.harnessDocsRead);
       setDocsInfo(docs);
       setPiAppendDraft(docs.piAppendSystem);
       setPiRustAppendDraft(docs.piRustAppendSystem ?? "");
@@ -221,15 +240,48 @@ export function AgentSettings({
   }, [report]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setBotManualOpen(false);
+      return;
+    }
+    setPanel(initialPanel);
+    if (initialPanel === "pi") setModelsOpened(true);
+    if (initialPanel === "voice") setVoiceOpened(true);
     setSettingsError("");
     setDocsInfo(null);
     setDiagnoses({});
+  }, [open, initialPanel]);
+
+  const canQueryHost = open && (!isWindowMode || connection === "connected");
+  useEffect(() => {
+    if (!canQueryHost) return;
+    setSettingsError("");
     void refresh();
     void loadDocs();
-  }, [open, refresh, loadDocs]);
+  }, [canQueryHost, refresh, loadDocs]);
 
-  const inRemoteTab = open && panel === "evolution" && evolutionTab === "remote";
+  useEffect(() => {
+    if (!isWindowMode || !isTauri()) return;
+    const unlisten = listenTauriEvent<string>(
+      TAURI_EVENTS.agentSettingsPanel,
+      ({ payload }) => {
+        if (typeof payload !== "string" || !ALL_PANEL_IDS.has(payload)) return;
+        const next = payload as AgentSettingsPanelId;
+        if (next === "pi") setModelsOpened(true);
+        if (next === "voice") setVoiceOpened(true);
+        setPanel(next);
+      },
+    );
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, [isWindowMode]);
+
+  useEffect(() => {
+    if (panel !== "bot") setBotManualOpen(false);
+  }, [panel]);
+
+  const inRemoteTab = open && panel === "remote";
 
   useEffect(() => {
     if (!open) return;
@@ -294,8 +346,8 @@ export function AgentSettings({
         antigravityAgentsDraft !== docsInfo.antigravityAgents);
     if (
       (modelsDirty || acpModelsDirty || voiceDirty || docsDirty) &&
-      !(await confirmDialog("有未保存的设置，确定关闭？", {
-        title: "未保存的更改",
+      !(await confirmDialog(t("You have unsaved settings. Close anyway?"), {
+        title: t("Unsaved changes title"),
         kind: "warning",
       }))
     )
@@ -316,134 +368,208 @@ export function AgentSettings({
   ) => {
     if (!docsInfo || docsInfo[target] == null) return;
     if (
-      await act("harness.docs.save", {
+      await act(HOST_OPS.harnessDocsSave, {
         target,
         content,
         expected: docsInfo[target],
       })
     ) {
       setDocsInfo((value) => (value ? { ...value, [target]: content } : value));
-      toast.success("已保存");
+      toast.success(t("Saved"));
     }
   };
 
   const isHarnessPanel = HARNESS_PANELS.some(({ id }) => id === panel);
   const activeTab: HarnessTab =
-    panel === "pi" ? piTab : (acpTabs[panel] ?? "models");
+    panel === "pi" ? piTab : (acpTabs[panel] ?? (panel === "pi-rust" ? "general" : "models"));
   const showPiModels = panel === "pi" && activeTab === "models";
 
   const headerInfo = (() => {
     switch (panel) {
       case "pi":
-        return { title: "Pi", subtitle: "原生 RPC 与扩展生态配置" };
+        return { title: "Pi", mode: t("Native"), detail: t("Native RPC") };
       case "pi-rust":
         return {
           title: "Pi Rust",
-          subtitle:
-            "Windows x64 运行器，独立配置目录并单向同步 Pi 模型（登录已禁用）",
+          mode: t("Embedded"),
+          detail: t("Embedded Rust runtime"),
         };
       case "acp:codex":
-        return { title: "Codex", subtitle: "OpenAI Codex CLI (ACP)" };
+        return { title: "Codex", mode: "ACP", detail: "Codex CLI (ACP)" };
       case "acp:antigravity":
         return {
           title: "Antigravity",
-          subtitle: "Google Antigravity CLI (ACP)",
+          mode: "ACP",
+          detail: "Antigravity CLI (ACP)",
         };
+      case "voice":
+        return { title: t("Voice"), mode: "", detail: "" };
       case "general":
-        return { title: "通用设置", subtitle: "桌面通知、项目外观与语音配置" };
-      case "evolution":
-        return { title: "无限进化", subtitle: "远程连接与浏览器协作" };
+        return { title: t("Environment (+Web)"), mode: "", detail: "" };
+      case "bot":
+        return { title: t("Bot Steward"), mode: "", detail: "" };
+      case "orchestration":
+        return { title: t("Agent Orchestration"), mode: "", detail: "" };
+      case "cron":
+        return { title: t("Scheduled Tasks"), mode: "", detail: "" };
+      case "skills":
+        return { title: t("Built-in Skills"), mode: "", detail: "" };
+      case "remote":
+        return { title: t("Remote Access"), mode: "", detail: "" };
       default:
-        return { title: "Agent 设置", subtitle: "" };
+        return { title: t("Agent Settings"), mode: "", detail: "" };
     }
   })();
 
+  const handleHeaderPointerDown = (e: ReactPointerEvent<HTMLElement>) => {
+    if (!isWindowMode || e.button !== 0 || !isTauri()) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        "button, input, select, textarea, a, [role='tab'], [role='tablist'], [role='switch'], [data-slot='button']",
+      )
+    ) {
+      return;
+    }
+    void getCurrentWindow().startDragging().catch(() => {});
+  };
+
   const activeDevices = devices.devices.filter((d) => !d.revoked);
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(value) => {
-        if (!value) void close();
-      }}
-    >
-      <DialogContent className="agent-settings-dialog sm:max-w-5xl">
-        <DialogTitle className="sr-only">Agent 设置</DialogTitle>
-        <DialogDescription className="sr-only">
-          配置代理、项目和工作区。
-        </DialogDescription>
-        <div className="agent-settings-layout">
+  const content = (
+    <>
+      <div className="agent-settings-layout">
           <AgentSettingsNavigation
             panel={panel}
             diagnoses={diagnoses}
             remoteEnabled={remote.enabled}
+            voiceEnabled={voiceEnabled}
+            windowMode={isWindowMode}
             onSelect={(id) => {
               if (id === "pi") setModelsOpened(true);
-              if (id === "general") setVoiceOpened(true);
+              if (id === "voice") setVoiceOpened(true);
               setPanel(id);
             }}
           />
 
           <div className="agent-settings-main">
-            <header className="agent-settings-header">
-              {isHarnessPanel && panel !== "pi-rust" && (
+            <header
+              className="agent-settings-header"
+              data-dialog-drag-handle={isWindowMode ? undefined : ""}
+              data-tauri-drag-region={isWindowMode ? true : undefined}
+              onPointerDown={isWindowMode ? handleHeaderPointerDown : undefined}
+            >
+              {isHarnessPanel ? (
                 <AgentSettingsTabs
-                  title={`${headerInfo.title} 设置`}
-                  tabs={HARNESS_TABS}
+                  title={`${headerInfo.title} ${t("Settings")}`}
+                  tabs={HARNESS_TABS.map(([id, key]) => [id, t(key)] as const)}
                   value={activeTab}
                   onSelect={(id) => {
                     if (panel === "pi") setPiTab(id);
                     else setAcpTabs((current) => ({ ...current, [panel]: id }));
                   }}
                 />
-              )}
-              {panel === "general" && (
-                <AgentSettingsTabs title={headerInfo.title} tabs={GENERAL_TABS}
-                  value={generalTab} onSelect={setGeneralTab} />
-              )}
-              {panel === "evolution" && (
-                <AgentSettingsTabs
-                  title={headerInfo.title}
-                  tabs={EVOLUTION_TABS}
-                  value={evolutionTab}
-                  onSelect={setEvolutionTab}
-                />
+              ) : (
+                <h1 className="truncate text-[13px] font-medium text-foreground/90">
+                  {headerInfo.title}
+                </h1>
               )}
 
-              <div className="flex min-w-0 items-center gap-2.5">
-                {isHarnessPanel && <HarnessIcon harnessId={panel} size={18} />}
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <h1 className="truncate text-sm font-semibold text-foreground">
-                      {headerInfo.title}
-                    </h1>
-                    {isHarnessPanel && diagnoses[panel] && (
-                      <span
-                        className={cn(
-                          "hidden sm:inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10px] font-medium",
-                          verdictMeta(diagnoses[panel]).pill,
-                        )}
-                      >
-                        <span
-                          className={cn(
-                            "size-1.5 rounded-full",
-                            verdictMeta(diagnoses[panel]).dot,
-                          )}
-                        />
-                        {verdictMeta(diagnoses[panel]).label}
-                      </span>
+              <div className="flex shrink-0 items-center gap-2">
+                {panel === "voice" && (
+                  <>
+                    <Button
+                      type="button"
+                      size="icon-sm"
+                      variant="ghost"
+                      disabled={voiceBusy}
+                      title={t("Refresh")}
+                      aria-label={t("Refresh")}
+                      onClick={() => voiceActionRef.current?.refresh()}
+                    >
+                      <HugeiconsIcon
+                        icon={Refresh01Icon}
+                        size={14}
+                        className={voiceBusy ? "animate-spin" : undefined}
+                      />
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={voiceBusy || !voiceDirty}
+                      onClick={() => voiceActionRef.current?.save()}
+                    >
+                      {t("Save")}
+                    </Button>
+                  </>
+                )}
+                {panel === "remote" && remote.enabled && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="text-muted-foreground hover:text-foreground"
+                    title={t(
+                      "Disconnect all active remote connections and invalidate session cookies",
                     )}
+                    onClick={() =>
+                      void act(HOST_OPS.hostRemoteDisconnectAll, {}).then((ok) => {
+                        if (ok) {
+                          toast.success(
+                            t("Disconnected all active remote sessions"),
+                          );
+                        }
+                      })
+                    }
+                  >
+                    {t("Disconnect all")}
+                  </Button>
+                )}
+                {panel === "bot" && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="text-muted-foreground hover:text-foreground"
+                    onClick={() => setBotManualOpen(true)}
+                  >
+                    <HugeiconsIcon icon={Book02Icon} size={13} />
+                    {t("Guide")}
+                  </Button>
+                )}
+                {isHarnessPanel && (
+                  <div
+                    className="hidden sm:flex shrink-0 flex-col items-center justify-center gap-1 select-none text-foreground"
+                    title={
+                      diagnoses[panel]
+                        ? `${headerInfo.title} · ${headerInfo.detail} · ${verdictMeta(diagnoses[panel], t).label}`
+                        : `${headerInfo.title} · ${headerInfo.detail}`
+                    }
+                  >
+                    <span className="inline-flex items-center justify-center">
+                      <HarnessIcon harnessId={panel} size={16} />
+                    </span>
+                    <span className="text-[11px] leading-none tracking-tight text-muted-foreground/75">
+                      {headerInfo.mode}
+                    </span>
                   </div>
-                  {headerInfo.subtitle && (
-                    <p className="truncate text-[11px] text-muted-foreground">
-                      {headerInfo.subtitle}
-                    </p>
-                  )}
-                </div>
+                )}
+                <button
+                  type="button"
+                  aria-label={t("Close")}
+                  title={t("Close")}
+                  onClick={() => void close()}
+                  className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground/75 transition-colors outline-none hover:bg-destructive/15 hover:text-destructive focus-visible:ring-2 focus-visible:ring-ring/50"
+                >
+                  <HugeiconsIcon icon={Cancel01Icon} size={14} strokeWidth={1.75} />
+                </button>
               </div>
             </header>
 
             <div className="agent-settings-body reader-scrollbar">
-              <div className="agent-settings-content">
+              <div
+                key={isWindowMode ? (canQueryHost ? "host-ready" : "host-boot") : "dialog"}
+                className="agent-settings-content"
+              >
                 {settingsError && (
                   <div
                     role="alert"
@@ -452,7 +578,7 @@ export function AgentSettings({
                     <span>{settingsError}</span>
                     <button
                       type="button"
-                      aria-label="关闭错误"
+                      aria-label={t("Dismiss error")}
                       onClick={() => setSettingsError("")}
                     >
                       ×
@@ -487,13 +613,16 @@ export function AgentSettings({
                     <PiAssetsPanel kind={piTab} />
                   )}
 
-                {open && panel === "pi-rust" && (
+                {open && panel === "pi-rust" && activeTab !== "general" && (
+                  <HarnessAssetsPanel key={activeTab} harnessId={panel} kind={activeTab} />
+                )}
+                {open && panel === "pi-rust" && activeTab === "general" && (
                   <>
                     <PiRustSettingsPanel />
                     <HarnessDocumentEditor
                       config={{
                         id: "agent-pi-rust-instructions",
-                        label: "Pi Rust 全局追加指令",
+                        label: t("Pi Rust global appended instructions"),
                         path: docsInfo?.piRustAppendSystemPath,
                         value: piRustAppendDraft,
                         savedValue: docsInfo?.piRustAppendSystem ?? undefined,
@@ -515,38 +644,32 @@ export function AgentSettings({
                 )}
                 {HARNESS_PANELS.filter(({ id }) => id !== "pi-rust").map(
                   ({ id, label }) => {
-                    const harness = harnesses.find(
-                      (item) => item.id === id,
-                    ) ?? {
+                    const found = harnesses.find((item) => item.id === id);
+                    const providerMode =
+                      found?.capabilities.providerConfigMode ??
+                      (id === "pi" ? "pi" : id === "acp:codex" ? "codex" : "antigravity");
+                    const harness = found ?? {
                       id,
                       displayName: label,
-                      kind:
-                        id === "pi" ? ("nativePi" as const) : ("acp" as const),
-                      installed: diagnoses[id]?.installed ?? false,
-                      supportsResume: true,
-                      supportsModels: true,
-                      supportsThinking: id !== "acp:antigravity",
+                      kind: id === "pi" ? ("nativePi" as const) : ("acp" as const),
+                      capabilities: { providerConfigMode: providerMode },
                     };
                     const docConfig =
-                      harness.id === "pi"
+                      providerMode === "pi" && !found?.capabilities.isDesktopOnlyManaged
                         ? {
                             id: "agent-pi-instructions",
-                            label: "Pi 全局追加指令",
+                            label: t("Pi global appended instructions"),
                             path: docsInfo?.piAppendSystemPath,
                             value: piAppendDraft,
                             savedValue: docsInfo?.piAppendSystem,
                             disabled: !docsInfo,
                             onChange: setPiAppendDraft,
-                            onSave: () =>
-                              void saveDocument(
-                                "piAppendSystem",
-                                piAppendDraft,
-                              ),
+                            onSave: () => void saveDocument("piAppendSystem", piAppendDraft),
                           }
-                        : harness.id === "acp:codex"
+                        : providerMode === "codex"
                           ? {
                               id: "agent-codex-instructions",
-                              label: "Codex 全局指令",
+                              label: t("Codex global instructions"),
                               path: docsInfo?.codexAgentsPath,
                               value: codexAgentsDraft,
                               savedValue: docsInfo?.codexAgents,
@@ -560,7 +683,7 @@ export function AgentSettings({
                             }
                           : {
                               id: "agent-antigravity-instructions",
-                              label: "Antigravity 全局指令",
+                              label: t("Antigravity global instructions"),
                               path: docsInfo?.antigravityAgentsPath,
                               value: antigravityAgentsDraft,
                               savedValue: docsInfo?.antigravityAgents,
@@ -596,7 +719,7 @@ export function AgentSettings({
                           }}
                           docConfig={docConfig}
                           onSavePolicy={async (harnessId, patch) => {
-                            await act("host.policy.set", {
+                            await act(HOST_OPS.hostPolicySet, {
                               harnessId,
                               ...patch,
                             });
@@ -608,116 +731,108 @@ export function AgentSettings({
                   },
                 )}
 
-                {panel === "general" && generalTab === "prefs" && (
-                  <section className="space-y-4">
-                    <SettingSectionHeader
-                      title="提醒"
-                      description="整合任务栏角标、提示音与桌面通知提醒，默认全部开启。"
-                    />
-                    <SettingCard>
-                      <SettingRow
-                        htmlFor="agent-badge-switch"
-                        title="任务栏待读角标"
-                        description="在应用图标右下角及 Agent 标签页显示已完成、尚未查看的代理任务数量。"
-                        control={
-                          <Switch
-                            id="agent-badge-switch"
-                            checked={reminderPrefs.badge}
-                            onCheckedChange={(checked) => {
-                              setAgentReminderPreference("badge", checked);
-                            }}
-                          />
-                        }
-                      />
-                      <SettingRow
-                        htmlFor="agent-sound-switch"
-                        title="完成与确认提示音"
-                        description="当会话在后台结束、失败或等待操作确认时播放轻柔提示音，方便佩戴耳机时感知。"
-                        control={
-                          <>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-                              onClick={() => previewAgentSound()}
-                            >
-                              试听
-                            </Button>
+                {panel === "general" && (
+                  <div className="space-y-6">
+                    <SettingSection title={t("Reminders")}>
+                      <SettingCard>
+                        <SettingRow
+                          htmlFor="agent-badge-switch"
+                          title={t("Taskbar unread badge")}
+                          info={t("Show unread count on icon and tabs")}
+                          control={
                             <Switch
-                              id="agent-sound-switch"
-                              checked={reminderPrefs.sound}
+                              id="agent-badge-switch"
+                              checked={reminderPrefs.badge}
                               onCheckedChange={(checked) => {
-                                setAgentReminderPreference("sound", checked);
-                                if (checked) previewAgentSound();
+                                setAgentReminderPreference("badge", checked);
                               }}
                             />
-                          </>
-                        }
-                      />
-                      <SettingRow
-                        htmlFor="agent-notify-switch"
-                        title="右下角桌面通知弹窗"
-                        description="当窗口未聚焦、Agent 完成当前回合或等待确认时在系统右下角发送桌面通知提醒。"
-                        control={
-                          <Switch
-                            id="agent-notify-switch"
-                            checked={reminderPrefs.notify}
-                            onCheckedChange={(checked) => {
-                              setAgentReminderPreference("notify", checked);
-                            }}
-                          />
-                        }
-                      />
-                    </SettingCard>
-                  </section>
-                )}
+                          }
+                        />
+                        <SettingRow
+                          htmlFor="agent-sound-switch"
+                          title={t("Completion & confirmation sound")}
+                          info={t(
+                            "Play when a background run finishes, fails, or awaits confirmation",
+                          )}
+                          control={
+                            <div className="flex items-center gap-2">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="xs"
+                                className="border-border/50 text-muted-foreground hover:text-foreground"
+                                onClick={() => previewAgentSound()}
+                              >
+                                {t("Preview")}
+                              </Button>
+                              <Switch
+                                id="agent-sound-switch"
+                                checked={reminderPrefs.sound}
+                                onCheckedChange={(checked) => {
+                                  setAgentReminderPreference("sound", checked);
+                                  if (checked) previewAgentSound();
+                                }}
+                              />
+                            </div>
+                          }
+                        />
+                        <SettingRow
+                          htmlFor="agent-notify-switch"
+                          title={t("Desktop notifications")}
+                          info={t("Notify when window is unfocused")}
+                          control={
+                            <Switch
+                              id="agent-notify-switch"
+                              checked={reminderPrefs.notify}
+                              onCheckedChange={(checked) => {
+                                setAgentReminderPreference("notify", checked);
+                              }}
+                            />
+                          }
+                        />
+                      </SettingCard>
+                    </SettingSection>
 
-                {panel === "general" && generalTab === "prefs" && (
-                  <section className="space-y-4">
-                    <SettingSectionHeader
-                      title="项目外观"
-                      description="与左侧工作区文件夹配色保持视觉呼应，仅匹配同名项目。"
-                    />
-                    <SettingCard>
-                      <SettingRow
-                        htmlFor="agent-project-color-sync-switch"
-                        title="同步左侧工作区颜色"
-                        description={
-                          <span>
-                            开启后，仅将名称完全一致的左侧工作区文件夹颜色柔和同步到
-                            Agent 项目图标。
-                            {projectColorSyncEnabled && (
-                              <span className="ml-1 text-foreground/80">
-                                当前已匹配 {matchedProjectCount} 个同名项目。
-                              </span>
-                            )}
-                          </span>
-                        }
-                        control={
-                          <Switch
-                            id="agent-project-color-sync-switch"
-                            checked={projectColorSyncEnabled}
-                            onCheckedChange={(checked) => {
-                              setAgentProjectColorSyncEnabled(checked);
-                            }}
-                          />
-                        }
-                      />
-                    </SettingCard>
-                  </section>
+                    <SettingSection title={t("Workspace & collaboration")}>
+                      <SettingCard>
+                        <SettingRow
+                          htmlFor="agent-project-color-sync-switch"
+                          title={t("Sync sidebar workspace colors")}
+                          control={
+                            <Switch
+                              id="agent-project-color-sync-switch"
+                              checked={projectColorSyncEnabled}
+                              onCheckedChange={(checked) => {
+                                setAgentProjectColorSyncEnabled(checked);
+                              }}
+                            />
+                          }
+                        />
+                        <BrowserSettingsRow />
+                      </SettingCard>
+                    </SettingSection>
+                  </div>
                 )}
 
                 {open && voiceOpened && (
-                  <div hidden={panel !== "general" || generalTab !== "voice"}>
+                  <div hidden={panel !== "voice"}>
                     <VoiceSettingsPanel
                       embedded
+                      hideHeader
+                      actionRef={voiceActionRef}
                       onDirtyChange={setVoiceDirty}
+                      onBusyChange={setVoiceBusy}
                     />
                   </div>
                 )}
 
-                {panel === "evolution" && evolutionTab === "browser" && <BrowserSettingsPanel />}
+                {panel === "orchestration" && <OrchestrationSettingsPanel />}
+                {panel === "cron" && <CronSettingsCard />}
+                {panel === "skills" && <BuiltinSkillsPanel />}
+                {panel === "bot" && (
+                  <BotSettingsPanel />
+                )}
                 {inRemoteTab && (
                   <RemoteSettingsPanel
                     remote={remote}
@@ -771,12 +886,14 @@ export function AgentSettings({
                     }}
                     onReset={() => {
                       void confirmDialog(
-                        "确定停止远程连接服务并清空所有已配对设备与配置？",
+                        t(
+                          "Stop remote access and clear all paired devices and settings?",
+                        ),
                         {
-                          title: "清空远程配置",
+                          title: t("Clear remote configuration"),
                           kind: "warning",
-                          okLabel: "清空",
-                          cancelLabel: "取消",
+                          okLabel: t("Clear"),
+                          cancelLabel: t("Cancel"),
                         },
                       ).then((confirmed) => {
                         if (!confirmed) return;
@@ -786,7 +903,9 @@ export function AgentSettings({
                           setQr("");
                           setAddress("");
                           setPort("7331");
-                          toast.success("已清空远程连接配置");
+                          toast.success(
+                            t("Remote access configuration cleared"),
+                          );
                         });
                       });
                     }}
@@ -797,6 +916,38 @@ export function AgentSettings({
             </div>
           </div>
         </div>
+        <BotManualDialog
+          open={botManualOpen}
+          onClose={() => setBotManualOpen(false)}
+        />
+      </>
+  );
+
+  if (isWindowMode) {
+    return (
+      <div className="codev-settings-surface agent-settings-window">
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(value) => {
+        if (!value) void close();
+      }}
+    >
+      <DialogContent
+        draggable
+        showCloseButton={false}
+        className="codev-settings-surface agent-settings-dialog sm:max-w-5xl"
+      >
+        <DialogTitle className="sr-only">{t("Agent Settings")}</DialogTitle>
+        <DialogDescription className="sr-only">
+          {t("Configure agents, capabilities, and workspace connections")}
+        </DialogDescription>
+        {content}
       </DialogContent>
     </Dialog>
   );

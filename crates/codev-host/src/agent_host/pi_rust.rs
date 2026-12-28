@@ -151,6 +151,7 @@ impl ForkWorkspace {
         id: &str,
         cwd: &str,
         entry_id: Option<&str>,
+        live: bool,
     ) -> Result<(Self, Option<String>), String> {
         let source = recover(data, source, cwd)?.ok_or("Pi Rust 原生存档尚未写入")?;
         let directory = session_dir(data, id, true)?;
@@ -168,7 +169,15 @@ impl ForkWorkspace {
         if bytes > 128 * 1024 * 1024 {
             return Err("Pi Rust 存档超过 128 MiB".into());
         }
-        let rpc_entry_id = match entry_id {
+        let effective_entry = if live && entry_id.is_none() {
+            Some(
+                super::history::pi_latest_completed_assistant_entry(&workspace.source)?
+                    .ok_or("首轮回复尚未完成，暂无可分叉的历史节点")?,
+            )
+        } else {
+            entry_id.map(str::to_string)
+        };
+        let rpc_entry_id = match effective_entry.as_deref() {
             Some(eid) if super::history::pi_entry_is_user(&workspace.source, eid) != Some(true) => {
                 super::history::write_pi_branch_until(
                     &workspace.source,
@@ -180,7 +189,11 @@ impl ForkWorkspace {
                 None
             }
             other => {
-                fs::copy(&workspace.source, workspace.seed()).map_err(|error| error.to_string())?;
+                if live {
+                    super::history::copy_pi_jsonl_complete_lines(&workspace.source, &workspace.seed())?;
+                } else {
+                    fs::copy(&workspace.source, workspace.seed()).map_err(|error| error.to_string())?;
+                }
                 other.map(str::to_string)
             }
         };
@@ -376,7 +389,12 @@ pub(super) fn launch_args(
     };
     let profile = install::ensure_profile(data)?;
     let append_system = ensure_append_system(data)?;
-    let mut args = vec![if trusted { "--approve" } else { "--no-approve" }.into()];
+    let mut args = vec![if trusted {
+        "--approve"
+    } else {
+        "--no-approve"
+    }
+    .into()];
     if !trusted {
         let has_global_mcp = profile.join("mcp.json").is_file();
         // Keep user-level skills enabled natively while `--no-approve` still blocks untrusted
@@ -395,6 +413,14 @@ pub(super) fn launch_args(
         if has_global_mcp {
             args.extend(["-e".into(), "builtin:mcp".into()]);
         }
+    }
+    if let Some(usd) = binding
+        .subagent
+        .as_ref()
+        .and_then(|meta| meta.max_cost_usd)
+        .filter(|usd| usd.is_finite() && *usd > 0.0)
+    {
+        args.extend(["--max-cost".into(), format!("{usd:.4}")]);
     }
     args.extend([
         "--mode".into(),
@@ -448,8 +474,4 @@ pub(super) fn check_state(
         state["sessionFile"] = Value::Null;
     }
     Ok(())
-}
-
-pub(super) fn shared_auth(data: &Path) -> Value {
-    super::pi_settings::read_model_config_file(&install::profile_dir(data).join("auth.json"))
 }

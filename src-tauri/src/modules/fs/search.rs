@@ -32,42 +32,8 @@ pub struct SearchResult {
     pub matched: usize,
 }
 
-/// Hard cap on entries the walker is allowed to visit before bailing. Protects
-/// against pathological roots like $HOME where there's no .gitignore and the
-/// tree is effectively unbounded.
-const MAX_SCANNED: usize = 200_000;
-
-/// Directory names pruned unconditionally — they're rarely useful in a
-/// file-explorer search and they dominate scan time when present.
-const PRUNE_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    "target",
-    "dist",
-    "build",
-    "out",
-    ".next",
-    ".turbo",
-    ".cache",
-    ".venv",
-    "__pycache__",
-    ".ruff_cache",
-    "vendor",
-    "artifacts",
-    ".reference-cache",
-    ".playwright-cli",
-    "output",
-];
-
-fn keep_search_entry(dent: &ignore::DirEntry) -> bool {
-    if dent.depth() == 0 {
-        return true;
-    }
-    dent.file_name()
-        .to_str()
-        .map(|name| !PRUNE_DIRS.contains(&name))
-        .unwrap_or(true)
-}
+use codev_host::fs::{keep_search_entry, MAX_SCANNED};
+use codev_host::util::lock_or_recover;
 
 /// 单根搜索请求的取消标志，仅在请求执行期间保留。
 #[derive(Default)]
@@ -78,7 +44,7 @@ pub struct SearchState {
 /// 停止已被新输入替代的搜索。
 #[tauri::command]
 pub fn fs_search_cancel(state: tauri::State<'_, SearchState>, request_id: String) {
-    if let Some(cancel) = state.requests.lock().unwrap().get(&request_id) {
+    if let Some(cancel) = lock_or_recover(&state.requests).get(&request_id) {
         cancel.store(true, Ordering::Relaxed);
     }
 }
@@ -94,11 +60,7 @@ pub async fn fs_search_query(
     workspace: Option<WorkspaceEnv>,
 ) -> Result<SearchResult, String> {
     let cancel = Arc::new(AtomicBool::new(false));
-    state
-        .requests
-        .lock()
-        .unwrap()
-        .insert(request_id.clone(), cancel.clone());
+    lock_or_recover(&state.requests).insert(request_id.clone(), cancel.clone());
     let result = tauri::async_runtime::spawn_blocking(move || {
         search_walk(
             vec![root],
@@ -114,7 +76,7 @@ pub async fn fs_search_query(
     })
     .await
     .map_err(|error| error.to_string());
-    state.requests.lock().unwrap().remove(&request_id);
+    lock_or_recover(&state.requests).remove(&request_id);
     result?
 }
 
@@ -133,7 +95,7 @@ fn search_walk(roots: Vec<String>, query: String, limit: Option<usize>, workspac
         });
     }
     let cap = if progress.is_some() { usize::MAX } else { limit.unwrap_or(200).min(200_001) };
-    let show_hidden = show_hidden.unwrap_or(false);
+    let show_hidden = show_hidden.unwrap_or(true);
     let workspace = WorkspaceEnv::from_option(workspace);
     let root_inputs: Vec<String> = roots
         .into_iter()
@@ -298,79 +260,6 @@ fn rank_direct(cands: Vec<SearchHit>, query: &str, cap: usize) -> Vec<SearchHit>
         .take(cap)
         .map(|(_, _, _, candidate)| candidate)
         .collect()
-}
-
-#[derive(Serialize)]
-pub struct ListFilesResult {
-    pub files: Vec<String>,
-    pub truncated: bool,
-}
-
-#[tauri::command]
-pub fn fs_list_files(
-    root: String,
-    limit: Option<usize>,
-    max_depth: Option<usize>,
-    workspace: Option<WorkspaceEnv>,
-    show_hidden: Option<bool>,
-) -> Result<ListFilesResult, String> {
-    const DEFAULT_LIMIT: usize = 2_000;
-    const HARD_LIMIT: usize = 10_000;
-    const DEFAULT_DEPTH: usize = 8;
-    const HARD_DEPTH: usize = 16;
-
-    let cap = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, HARD_LIMIT);
-    let depth = max_depth.unwrap_or(DEFAULT_DEPTH).clamp(1, HARD_DEPTH);
-    let show_hidden = show_hidden.unwrap_or(false);
-    let workspace = WorkspaceEnv::from_option(workspace);
-    let root_path = resolve_path(&root, &workspace);
-    if !root_path.is_dir() {
-        return Err(format!("not a directory: {root}"));
-    }
-
-    let walker = WalkBuilder::new(&root_path)
-        .hidden(!show_hidden)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .ignore(true)
-        .parents(true)
-        .follow_links(false)
-        .max_depth(Some(depth))
-        .filter_entry(keep_search_entry)
-        .build();
-
-    let mut files: Vec<String> = Vec::with_capacity(cap.min(256));
-    let mut scanned: usize = 0;
-    let mut truncated = false;
-
-    for dent in walker.flatten() {
-        scanned += 1;
-        if scanned > MAX_SCANNED {
-            truncated = true;
-            break;
-        }
-        let is_file = dent.file_type().map(|t| t.is_file()).unwrap_or(false);
-        if !is_file {
-            continue;
-        }
-        let path = dent.path();
-        let rel = match path.strip_prefix(&root_path) {
-            Ok(r) => to_canon(r),
-            Err(_) => continue,
-        };
-        if rel.is_empty() {
-            continue;
-        }
-        files.push(rel);
-        if files.len() >= cap {
-            truncated = true;
-            break;
-        }
-    }
-
-    files.sort_by_key(|a| a.to_lowercase());
-    Ok(ListFilesResult { files, truncated })
 }
 
 fn display_path(

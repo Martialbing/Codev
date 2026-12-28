@@ -1,27 +1,52 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Button } from "@/components/ui/button";
-import { SettingCard, SettingNote, SettingRow, SettingSectionHeader } from "@/shared/ui-primitives";
+import { useT } from "@/lib/i18n";
+import { HOST_OPS } from "@/shared/host-rpc";
+import {
+  SettingCard,
+  SettingCountBadge,
+  SettingNote,
+  SettingSectionHeader,
+  SettingSegmentedControl,
+} from "@/shared/ui-primitives";
+import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type AgentAssetItem,
+  AssetListCard,
+  groupAssetsBySource,
+} from "./assetListShared";
+import {
+  getProviderOrderStorageKey,
+  loadProviderOrder,
+  sortByProviderOrder,
+} from "./providerOrder";
 import { useAgentStore } from "./store";
 
-type Asset = { name: string; path: string; source: string; status?: string | null };
-
-export function HarnessAssetsPanel({ harnessId, kind }: { harnessId: string; kind: "skills" | "plugins" }) {
-  const workspaceId = useAgentStore((state) => state.workspaceId);
-  const [items, setItems] = useState<Asset[]>([]);
+export function HarnessAssetsPanel({
+  harnessId,
+  kind,
+}: {
+  harnessId: string;
+  kind: "models" | "skills" | "plugins";
+}) {
+  const t = useT();
+  const [items, setItems] = useState<AgentAssetItem[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [activeSource, setActiveSource] = useState("");
   const requestId = useRef(0);
   const refresh = useCallback(async () => {
     const current = ++requestId.current;
     setBusy(true);
     setError("");
     try {
-      const result = await useAgentStore.getState().command<{ items: Asset[] }>(
-        "harness.assets.list", { harnessId, kind, workspaceId },
-      );
+      const result = await useAgentStore
+        .getState()
+        .command<{ items: AgentAssetItem[] }>(HOST_OPS.harnessAssetsList, {
+          harnessId,
+          kind,
+        });
       if (requestId.current === current) setItems(result.items);
     } catch (failure) {
       if (requestId.current === current) {
@@ -31,24 +56,66 @@ export function HarnessAssetsPanel({ harnessId, kind }: { harnessId: string; kin
     } finally {
       if (requestId.current === current) setBusy(false);
     }
-  }, [harnessId, kind, workspaceId]);
-  useEffect(() => { void refresh(); return () => { requestId.current += 1; }; }, [refresh]);
+  }, [harnessId, kind]);
+  useEffect(() => {
+    void refresh();
+    return () => {
+      requestId.current += 1;
+    };
+  }, [refresh]);
 
-  const title = kind === "skills" ? "技能" : "插件";
+  const groups = useMemo(() => {
+    const grouped = groupAssetsBySource(items, t);
+    if (kind !== "models") return grouped;
+    const order = loadProviderOrder(getProviderOrderStorageKey("pi"));
+    return sortByProviderOrder(grouped, ([provider]) => provider, order);
+  }, [items, kind, t]);
+  const isModelGroups = kind === "models" && groups.length > 0;
+  const useSegmented =
+    (kind === "skills" || kind === "plugins") && groups.length > 1;
+  const selectedSource =
+    groups.some(([source]) => source === activeSource)
+      ? activeSource
+      : (groups[0]?.[0] ?? "");
+  const visibleItems = useSegmented
+    ? (groups.find(([source]) => source === selectedSource)?.[1] ?? [])
+    : items;
+  const title = t(
+    { models: "Models", skills: "Skills", plugins: "Plugins" }[kind],
+  );
+
   return (
     <section className="space-y-4">
       <SettingSectionHeader
         title={title}
-        count={items.length}
-        description={
-          kind === "skills"
-            ? "当前工作区与全局环境中扫描到的可用技能。"
-            : "当前代理配置中的扩展与插件状态。"
-        }
         actions={
-          <Button size="icon-sm" variant="ghost" disabled={busy} title="刷新" aria-label="刷新" onClick={() => void refresh()}>
-            <HugeiconsIcon icon={Refresh01Icon} size={15} />
-          </Button>
+          <>
+            {useSegmented && (
+              <SettingSegmentedControl
+                ariaLabel={t("{title} source").replace("{title}", title)}
+                value={selectedSource}
+                onChange={setActiveSource}
+                options={groups.map(([source]) => ({
+                  value: source,
+                  label: source,
+                }))}
+              />
+            )}
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              disabled={busy}
+              title={t("Refresh")}
+              aria-label={t("Refresh")}
+              onClick={() => void refresh()}
+            >
+              <HugeiconsIcon
+                icon={Refresh01Icon}
+                size={14}
+                className={busy ? "animate-spin" : undefined}
+              />
+            </Button>
+          </>
         }
       />
       {error && (
@@ -57,43 +124,47 @@ export function HarnessAssetsPanel({ harnessId, kind }: { harnessId: string; kin
         </SettingNote>
       )}
       {!error && !items.length && (
-        <SettingNote>{busy ? "正在读取…" : `暂无${title}`}</SettingNote>
+        <SettingNote>
+          {busy
+            ? t("Loading items…")
+            : t("No {title}").replace("{title}", title)}
+        </SettingNote>
       )}
-      {items.length > 0 && (
+      {isModelGroups ? (
         <SettingCard>
-          {items.map((item) => (
-            <SettingRow
-              key={`${item.source}:${item.path}:${item.name}`}
-              title={
-                <span className="inline-flex flex-wrap items-center gap-1.5">
-                  <span>{item.name}</span>
-                  <span className="rounded-md border border-border/70 bg-muted/60 px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">
-                    {item.source}
-                  </span>
+          {groups.map(([provider, models]) => {
+            const modelNames = models.map((item) => item.name).join(" · ");
+            return (
+              <div
+                key={provider}
+                className="flex min-h-[42px] items-center gap-2.5 px-3.5 py-2"
+              >
+                <span className="max-w-[180px] shrink-0 truncate text-[12.5px] font-medium text-foreground/90">
+                  {provider}
                 </span>
-              }
-              description={item.path ? <span className="font-mono text-[10px]">{item.path}</span> : undefined}
-              control={
-                <>
-                  {item.status && (
-                    <span className="rounded-full border border-border/70 bg-muted/50 px-2 py-0.5 text-[10px] text-muted-foreground">
-                      {item.status}
-                    </span>
+                <SettingCountBadge
+                  count={models.length}
+                  title={t("{count} models").replace(
+                    "{count}",
+                    String(models.length),
                   )}
-                  {item.path && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => void revealItemInDir(item.path).catch(useAgentStore.getState().report)}
-                    >
-                      打开位置
-                    </Button>
+                  ariaLabel={t("{count} models").replace(
+                    "{count}",
+                    String(models.length),
                   )}
-                </>
-              }
-            />
-          ))}
+                />
+                <span
+                  title={modelNames}
+                  className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-muted-foreground/70"
+                >
+                  {modelNames}
+                </span>
+              </div>
+            );
+          })}
         </SettingCard>
+      ) : (
+        visibleItems.length > 0 && <AssetListCard items={visibleItems} />
       )}
     </section>
   );

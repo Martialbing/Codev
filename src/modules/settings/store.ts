@@ -6,7 +6,7 @@ import {
 import type { KeyBinding, ShortcutId } from "@/shared/shortcuts";
 import { setI18nLocale } from "@/lib/i18n";
 import type { Locale } from "@/lib/i18n/types";
-import type { UnlistenFn } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "@/shared/ipc";
 
 export type ThemePref = "system" | "light" | "dark";
 
@@ -130,7 +130,6 @@ const KEY_SHOW_HIDDEN = "showHidden";
 const KEY_GIT_UI_ENABLED = "gitUiEnabled";
 const KEY_GIT_TREE_BADGES = "gitTreeBadges";
 const KEY_GIT_INBOX_ENABLED = "gitInboxEnabled";
-const LEGACY_KEY_SHOW_HIDDEN_DIRS = "showHiddenDirectories";
 const KEY_WORKSPACE_ROOTS = "workspaceRoots";
 const KEY_ACTIVE_WORKSPACE_ROOT = "activeWorkspaceRoot";
 const KEY_WORKSPACE_HISTORY_RESET_VERSION = "workspaceHistoryResetVersion";
@@ -320,10 +319,7 @@ export async function loadPreferences(): Promise<Preferences> {
       get<MarkdownDefaultView>(KEY_MARKDOWN_DEFAULT_VIEW) === "raw"
         ? "raw"
         : "rendered",
-    showHidden:
-      get<boolean>(KEY_SHOW_HIDDEN) ??
-      get<boolean>(LEGACY_KEY_SHOW_HIDDEN_DIRS) ??
-      DEFAULT_PREFERENCES.showHidden,
+    showHidden: true,
     gitUiEnabled:
       get<boolean>(KEY_GIT_UI_ENABLED) ?? DEFAULT_PREFERENCES.gitUiEnabled,
     gitTreeBadges:

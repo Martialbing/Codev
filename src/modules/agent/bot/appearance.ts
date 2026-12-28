@@ -1,0 +1,15 @@
+export {
+  type BotAppearancePack,
+  BUILTIN_APPEARANCES,
+  type BuiltinAppearanceId,
+  type BuiltinAppearancePreset,
+  DEFAULT_APPEARANCE_ID,
+  DEFAULT_SPRITE_PALETTE,
+  effectiveEntrySize,
+  isBuiltinAppearance,
+  LIVING_SPRITE_PALETTES,
+  type LivingSpritePalette,
+  type LivingSpritePaletteId,
+  resolveSpriteCol,
+  resolveSpriteRow,
+} from "@/shared/bot-orb";

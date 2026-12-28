@@ -32,6 +32,9 @@ pub trait HarnessDriver: Send + Sync {
     fn is_antigravity(&self) -> bool {
         false
     }
+    fn uses_managed_provider_catalog(&self) -> bool {
+        self.is_codex() || self.is_antigravity()
+    }
     fn uses_acp_fork(&self) -> bool {
         self.is_codex() || self.is_antigravity()
     }
@@ -40,6 +43,9 @@ pub trait HarnessDriver: Send + Sync {
     }
     fn supports_native_fork(&self) -> bool {
         self.baseline_capabilities().supports_fork
+    }
+    fn supports_live_fork(&self) -> bool {
+        self.baseline_capabilities().supports_live_fork
     }
     fn supports_thinking_fallback(&self) -> bool {
         self.is_codex() || self.is_antigravity()
@@ -71,6 +77,18 @@ pub trait HarnessDriver: Send + Sync {
     }
     fn supports_offline_model_config(&self) -> bool {
         self.baseline_capabilities().supports_offline_model_config
+    }
+    fn supports_subagent_max_cost(&self) -> bool {
+        self.is_managed_pi()
+    }
+    fn supports_subagent_target(&self) -> bool {
+        true
+    }
+    fn list_skills(&self, _cwd: Option<&str>) -> Result<Value, String> {
+        Err("不支持的代理".into())
+    }
+    fn list_plugins(&self) -> Result<Value, String> {
+        Err("不支持的代理".into())
     }
     fn diagnose(&self, descriptor: &HarnessDescriptor) -> Value;
 }
@@ -157,7 +175,14 @@ impl HarnessDriver for PiDriver {
             supports_slash_skill_invocation: true,
             supports_background_steer_wait: false,
             supports_partial_fork: true,
+            supports_live_fork: true,
             is_desktop_only_managed: false,
+            installable_in_app: false,
+            uses_managed_provider_catalog: false,
+            provider_config_mode: "pi".into(),
+            filters_skill_slash_commands: true,
+            hides_mode_config_option: false,
+            supports_live_steer: true,
         }
     }
 
@@ -206,7 +231,6 @@ impl HarnessDriver for PiRustDriver {
     fn is_managed_pi(&self) -> bool {
         true
     }
-
     fn wire(&self) -> Wire {
         Wire::Pi
     }
@@ -231,7 +255,14 @@ impl HarnessDriver for PiRustDriver {
             supports_slash_skill_invocation: true,
             supports_background_steer_wait: false,
             supports_partial_fork: true,
+            supports_live_fork: true,
             is_desktop_only_managed: true,
+            installable_in_app: true,
+            uses_managed_provider_catalog: false,
+            provider_config_mode: "pi".into(),
+            filters_skill_slash_commands: false,
+            hides_mode_config_option: false,
+            supports_live_steer: true,
         }
     }
 
@@ -296,8 +327,23 @@ impl HarnessDriver for CodexDriver {
             supports_slash_skill_invocation: false,
             supports_background_steer_wait: false,
             supports_partial_fork: true,
+            supports_live_fork: true,
             is_desktop_only_managed: false,
+            installable_in_app: false,
+            uses_managed_provider_catalog: true,
+            provider_config_mode: "codex".into(),
+            filters_skill_slash_commands: false,
+            hides_mode_config_option: true,
+            supports_live_steer: true,
         }
+    }
+
+    fn list_skills(&self, cwd: Option<&str>) -> Result<Value, String> {
+        super::asset_inventory::codex_skills(cwd)
+    }
+
+    fn list_plugins(&self) -> Result<Value, String> {
+        super::asset_inventory::cli_plugins("codex")
     }
 
     fn diagnose(&self, d: &HarnessDescriptor) -> Value {
@@ -410,9 +456,24 @@ impl HarnessDriver for AntigravityDriver {
             supports_workspace_skills: true,
             supports_slash_skill_invocation: true,
             supports_background_steer_wait: true,
-            supports_partial_fork: false,
+            supports_partial_fork: true,
+            supports_live_fork: false,
             is_desktop_only_managed: false,
+            installable_in_app: false,
+            uses_managed_provider_catalog: true,
+            provider_config_mode: "antigravity".into(),
+            filters_skill_slash_commands: false,
+            hides_mode_config_option: false,
+            supports_live_steer: true,
         }
+    }
+
+    fn list_skills(&self, cwd: Option<&str>) -> Result<Value, String> {
+        super::asset_inventory::antigravity_skills(cwd)
+    }
+
+    fn list_plugins(&self) -> Result<Value, String> {
+        super::asset_inventory::cli_plugins("agy")
     }
 
     fn diagnose(&self, d: &HarnessDescriptor) -> Value {
@@ -460,7 +521,14 @@ impl HarnessDriver for GenericAcpDriver {
             supports_slash_skill_invocation: true,
             supports_background_steer_wait: false,
             supports_partial_fork: false,
+            supports_live_fork: false,
             is_desktop_only_managed: false,
+            installable_in_app: false,
+            uses_managed_provider_catalog: false,
+            provider_config_mode: String::new(),
+            filters_skill_slash_commands: false,
+            hides_mode_config_option: false,
+            supports_live_steer: false,
         }
     }
 

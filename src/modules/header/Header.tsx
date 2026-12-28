@@ -6,6 +6,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -15,13 +16,14 @@ import {
 import { WindowControls } from "@/components/WindowControls";
 import { useT } from "@/lib/i18n";
 import { IS_MAC, USE_CUSTOM_WINDOW_CONTROLS } from "@/lib/platform";
-import { fileIconUrl, useFileIconsReady } from "@/shared/file-icons";
+import { FileIcon } from "@/shared/file-icons";
 import type { Tab } from "@/modules/tabs";
 import { labelFor } from "@/modules/tabs";
 import { NotepadHeaderButton } from "@/modules/notepad";
 import Files01Icon from "@hugeicons/core-free-icons/Files01Icon";
 import FolderTreeIcon from "@hugeicons/core-free-icons/FolderTreeIcon";
 import Globe02Icon from "@hugeicons/core-free-icons/Globe02Icon";
+
 import Settings01Icon from "@hugeicons/core-free-icons/Settings01Icon";
 import TerminalIcon from "@hugeicons/core-free-icons/TerminalIcon";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -38,12 +40,17 @@ import {
   type SearchTarget,
 } from "./SearchInline";
 
+export type HeaderPanelToggle = {
+  kind: "workspace" | "dock";
+  collapsed?: boolean;
+  onToggle: () => void;
+};
+
 type Props = {
-  onToggleSidebar: () => void;
+  leftPanelToggle: HeaderPanelToggle;
+  rightPanelToggle: HeaderPanelToggle;
   dockNotepad?: boolean;
   onOpenSettings: () => void;
-  terminalPanelCollapsed: boolean;
-  onToggleTerminalPanel: () => void;
   searchTarget: SearchTarget;
   searchRef: RefObject<SearchInlineHandle | null>;
   openFileTabs: Tab[];
@@ -51,6 +58,57 @@ type Props = {
   onSelectFile: (id: number) => void;
   onOpenWebUrl: (url: string) => void;
 };
+
+type PanelToggleDescriptor = {
+  icon: typeof FolderTreeIcon;
+  iconSize: number;
+  title: (collapsed: boolean, t: ReturnType<typeof useT>) => string;
+  ariaLabel: (collapsed: boolean, t: ReturnType<typeof useT>) => string;
+};
+
+const PANEL_TOGGLE_DESCRIPTORS: Record<
+  HeaderPanelToggle["kind"],
+  PanelToggleDescriptor
+> = {
+  workspace: {
+    icon: FolderTreeIcon,
+    iconSize: 16,
+    title: () => "多根工作区",
+    ariaLabel: (_collapsed, t) => t("Toggle sidebar"),
+  },
+  dock: {
+    icon: TerminalIcon,
+    iconSize: 15,
+    title: (collapsed, t) =>
+      t(collapsed ? "Show plugin panel" : "Hide plugin panel"),
+    ariaLabel: (collapsed, t) =>
+      t(collapsed ? "Show plugin panel" : "Hide plugin panel"),
+  },
+};
+
+function HeaderPanelToggleButton({ toggle }: { toggle: HeaderPanelToggle }) {
+  const t = useT();
+  const meta = PANEL_TOGGLE_DESCRIPTORS[toggle.kind];
+  const collapsed = Boolean(toggle.collapsed);
+  const title = meta.title(collapsed, t);
+  const ariaLabel = meta.ariaLabel(collapsed, t);
+  return (
+    <Button
+      variant="ghost"
+      size="icon"
+      className="size-7 shrink-0 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+      onClick={toggle.onToggle}
+      title={title}
+      aria-label={ariaLabel}
+    >
+      <HugeiconsIcon
+        icon={meta.icon}
+        size={meta.iconSize}
+        strokeWidth={1.75}
+      />
+    </Button>
+  );
+}
 
 const COMPACT_WIDTH = 720;
 
@@ -79,7 +137,6 @@ function OpenFilePicker({
   onSelect: (id: number) => void;
 }) {
   const t = useT();
-  const iconsReady = useFileIconsReady();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -157,10 +214,9 @@ function OpenFilePicker({
                     className="shrink-0 text-sky-500"
                   />
                 ) : (
-                  <img
-                    src={fileIconUrl(tab.title, iconsReady)}
-                    alt=""
-                    className="size-3.5 shrink-0 object-contain"
+                  <FileIcon
+                    name={tab.title}
+                    className="size-3.5 shrink-0"
                   />
                 )}
                 <span className="min-w-0 flex-1">
@@ -241,13 +297,10 @@ function WebUrlLauncher({
       <PopoverContent
         align="start"
         sideOffset={6}
-        className="w-88 max-w-[calc(100vw-1rem)] gap-2.5 rounded-xl p-3"
+        className="w-84 max-w-[calc(100vw-1rem)] gap-2 rounded-xl p-2.5"
         onOpenAutoFocus={(event) => event.preventDefault()}
         onCloseAutoFocus={(event) => event.preventDefault()}
       >
-        <div className="text-xs font-medium text-foreground">
-          {t("Open Web Page in Viewport")}
-        </div>
         <form
           onSubmit={(event) => {
             event.preventDefault();
@@ -272,15 +325,9 @@ function WebUrlLauncher({
             {t("Confirm")}
           </Button>
         </form>
-        {error ? (
+        {error && (
           <div className="text-[11px] text-destructive">
             {t("Please enter a valid http/https URL")}
-          </div>
-        ) : (
-          <div className="text-[11px] text-muted-foreground">
-            {t(
-              "Access local services, dev previews, docs, or online web apps directly in an isolated viewport.",
-            )}
           </div>
         )}
         {recentUrls.length > 0 && (
@@ -317,11 +364,10 @@ function WebUrlLauncher({
 }
 
 export function Header({
-  onToggleSidebar,
+  leftPanelToggle,
+  rightPanelToggle,
   dockNotepad = false,
   onOpenSettings,
-  terminalPanelCollapsed,
-  onToggleTerminalPanel,
   searchTarget,
   searchRef,
   openFileTabs,
@@ -365,16 +411,7 @@ export function Header({
         }`}
       >
         <div className="flex shrink-0 items-center gap-0.5">
-          <Button
-            onClick={onToggleSidebar}
-            title="多根工作区"
-            aria-label={t("Toggle sidebar")}
-            variant="ghost"
-            size="icon-sm"
-            className="shrink-0 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-          >
-            <HugeiconsIcon icon={FolderTreeIcon} size={16} strokeWidth={1.75} />
-          </Button>
+          <HeaderPanelToggleButton toggle={leftPanelToggle} />
           {dockNotepad && <NotepadHeaderButton />}
         </div>
 
@@ -398,24 +435,7 @@ export function Header({
           <UpdateNotice />
           {settingsButton}
 
-          <Button
-            variant="ghost"
-            size="icon"
-            className="size-7 shrink-0 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-            onClick={onToggleTerminalPanel}
-            title={t(
-              terminalPanelCollapsed
-                ? "Show plugin panel"
-                : "Hide plugin panel",
-            )}
-            aria-label={t(
-              terminalPanelCollapsed
-                ? "Show plugin panel"
-                : "Hide plugin panel",
-            )}
-          >
-            <HugeiconsIcon icon={TerminalIcon} size={15} strokeWidth={1.75} />
-          </Button>
+          <HeaderPanelToggleButton toggle={rightPanelToggle} />
 
           {USE_CUSTOM_WINDOW_CONTROLS && (
             <>

@@ -12,7 +12,7 @@ import {
   type ThemePref,
 } from "@/modules/settings";
 import { isTauri, setWindowMaterial } from "@/shared/ipc";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ThemeProviderContext, type ThemeProviderState } from "./themeContext";
 import { applyTheme, clearTheme } from "./applyTheme";
 import { listCustomThemes, onCustomThemesChange } from "./customThemes";
@@ -23,6 +23,10 @@ import type { Theme } from "./types";
 type ThemeProviderProps = {
   children: React.ReactNode;
   defaultMode?: ThemePref;
+  /** False for transparent floating utility windows that must not install DWM/glass material or backdrop surfaces. */
+  manageWindowMaterial?: boolean;
+  /** Called once after the initial window material & theme sync completes so hidden windows can reveal without flashing. */
+  onMaterialReady?: () => void;
 };
 
 function readFastMode(fallback: ThemePref): ThemePref {
@@ -53,6 +57,8 @@ function resolveTheme(id: string, custom: Theme[]): Theme {
 export function ThemeProvider({
   children,
   defaultMode = "system",
+  manageWindowMaterial = true,
+  onMaterialReady,
 }: ThemeProviderProps) {
   const [mode, setModeState] = useState<ThemePref>(() =>
     readFastMode(defaultMode),
@@ -65,6 +71,9 @@ export function ThemeProvider({
       ? true
       : window.matchMedia("(prefers-color-scheme: dark)").matches,
   );
+  const readyFiredRef = useRef(false);
+  const onMaterialReadyRef = useRef(onMaterialReady);
+  onMaterialReadyRef.current = onMaterialReady;
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -119,35 +128,68 @@ export function ThemeProvider({
   const resolvedMode: "dark" | "light" =
     mode === "system" ? (systemDark ? "dark" : "light") : mode;
 
-  useEffect(() => {
-    const root = document.documentElement;
-    root.classList.remove("light", "dark");
-    root.classList.add(resolvedMode);
-  }, [resolvedMode]);
-
   const effectiveId = previewId ?? themeId;
   const activeTheme = useMemo(
     () => resolveTheme(effectiveId, customThemes),
     [effectiveId, customThemes],
   );
-  useEffect(() => {
-    if (effectiveId === DEFAULT_THEME_ID) {
-      clearTheme();
-      return;
-    }
-    applyTheme(activeTheme, resolvedMode);
-  }, [effectiveId, activeTheme, resolvedMode]);
+  const isFrosted = activeTheme.material === "frosted-glass";
+  // Both Light Crystal-Fog and Dark Obsidian-Blur glass use the white-ink optical palette
+  // (never black-on-gray over live wallpapers), while `data-glass-tone` + native material
+  // distinguish the user's chosen light vs dark glass mode.
+  const effectiveMode: "dark" | "light" = isFrosted ? "dark" : resolvedMode;
+  const glassTone: "dark" | "light" = resolvedMode;
 
   useEffect(() => {
     const root = document.documentElement;
+    root.classList.remove("light", "dark");
+    root.classList.add(effectiveMode);
+    if (isFrosted) {
+      root.dataset.glassTone = glassTone;
+    } else {
+      delete root.dataset.glassTone;
+    }
+  }, [effectiveMode, isFrosted, glassTone]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (effectiveId === DEFAULT_THEME_ID) {
+      clearTheme();
+      if (!manageWindowMaterial) {
+        delete root.dataset.themeMaterial;
+      }
+      return;
+    }
+    applyTheme(activeTheme, effectiveMode);
+    if (!manageWindowMaterial) {
+      delete root.dataset.themeMaterial;
+    }
+  }, [effectiveId, activeTheme, effectiveMode, manageWindowMaterial]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const notifyReady = () => {
+      if (readyFiredRef.current) return;
+      readyFiredRef.current = true;
+      onMaterialReadyRef.current?.();
+    };
+    if (!manageWindowMaterial) {
+      delete root.dataset.nativeGlass;
+      notifyReady();
+      return;
+    }
+    // Clear the boot-splash inline backgroundColor on <html> so WebView2 alpha channel exposes DWM backdrop.
+    if (isFrosted) {
+      root.style.removeProperty("background-color");
+    }
     let active = true;
-    const glass = activeTheme.material === "frosted-glass";
-    if (!glass) delete root.dataset.nativeGlass;
+    const materialDark = isFrosted ? glassTone === "dark" : effectiveMode === "dark";
+    if (!isFrosted) delete root.dataset.nativeGlass;
     if (isTauri()) {
-      const followSystem = mode === "system";
+      const followSystem = !isFrosted && mode === "system";
       void setWindowMaterial({
-        glass,
-        dark: resolvedMode === "dark",
+        glass: isFrosted,
+        dark: materialDark,
         followSystem,
       })
         .then((enabled) => {
@@ -162,12 +204,17 @@ export function ThemeProvider({
         .catch((error) => {
           if (active) root.dataset.nativeGlass = "false";
           console.warn("Window material unavailable", error);
+        })
+        .finally(() => {
+          if (active) notifyReady();
         });
+    } else {
+      notifyReady();
     }
     return () => {
       active = false;
     };
-  }, [activeTheme.material, mode, resolvedMode]);
+  }, [effectiveMode, glassTone, isFrosted, manageWindowMaterial, mode]);
 
   const setMode = useCallback((next: ThemePref) => {
     setModeState(next);
@@ -189,7 +236,7 @@ export function ThemeProvider({
   const value = useMemo<ThemeProviderState>(
     () => ({
       mode,
-      resolvedMode,
+      resolvedMode: effectiveMode,
       themeId,
       activeTheme,
       customThemes,
@@ -199,7 +246,7 @@ export function ThemeProvider({
     }),
     [
       mode,
-      resolvedMode,
+      effectiveMode,
       themeId,
       activeTheme,
       customThemes,
@@ -211,7 +258,7 @@ export function ThemeProvider({
 
   return (
     <ThemeProviderContext.Provider value={value}>
-      <SurfaceLayer />
+      {manageWindowMaterial && <SurfaceLayer />}
       {children}
     </ThemeProviderContext.Provider>
   );
