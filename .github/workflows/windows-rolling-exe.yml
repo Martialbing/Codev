@@ -1,0 +1,82 @@
+name: Windows Rolling Exe
+
+on:
+  workflow_dispatch:
+    inputs:
+      sync_upstream:
+        description: "Merge latest upstream/Twork before building"
+        required: false
+        type: boolean
+        default: true
+      upstream_branch:
+        description: "Upstream branch to merge"
+        required: false
+        type: string
+        default: "Twork"
+  schedule:
+    # 每天北京时间 06:00 自动拉取 upstream/Twork 并构建最新 codev.exe
+    - cron: "0 22 * * *"
+
+concurrency:
+  group: windows-rolling-exe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-exe:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream branch
+        if: ${{ github.event_name == 'schedule' || inputs.sync_upstream }}
+        shell: pwsh
+        run: |
+          $branch = "${{ inputs.upstream_branch || 'Twork' }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch https://github.com/nicheerfeng/Codev.git $branch
+          git merge --no-edit FETCH_HEAD
+          Write-Host "Merged upstream/$branch -> $(git rev-parse --short HEAD)"
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: windows-rolling-exe
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build codev.exe (no-bundle)
+        env:
+          CODEV_CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: pnpm tauri build --no-bundle
+
+      - name: Verify built exe
+        shell: pwsh
+        run: |
+          $exe = Join-Path "${{ github.workspace }}" "target\release\codev.exe"
+          if (-not (Test-Path $exe)) { throw "Missing built exe: $exe" }
+          Get-Item $exe | Select-Object Name, Length, LastWriteTime
+          "CODEV_BUILD_SHA=$(git rev-parse --short HEAD)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload codev.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codev-windows-exe
+          path: target/release/codev.exe
+          retention-days: 5
+          if-no-files-found: error
