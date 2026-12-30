@@ -31,6 +31,8 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
+    env:
+      CODEV_CARGO_TARGET_DIR: ${{ github.workspace }}/../codev-cargo-target
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -60,21 +62,20 @@ jobs:
 
       - uses: swatinem/rust-cache@v2
         with:
-          workspaces: . -> target
+          workspaces: . -> ../codev-cargo-target
           key: windows-rolling-exe
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build codev.exe (no-bundle)
-        env:
-          CODEV_CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: pnpm tauri build --no-bundle
 
       - name: Verify built exe
         shell: pwsh
         run: |
-          $exe = Join-Path "${{ github.workspace }}" "target\release\codev.exe"
+          $targetDir = [System.IO.Path]::GetFullPath($env:CODEV_CARGO_TARGET_DIR)
+          $exe = Join-Path $targetDir "release\codev.exe"
           if (-not (Test-Path $exe)) { throw "Missing built exe: $exe" }
           Get-Item $exe | Select-Object Name, Length, LastWriteTime
           "CODEV_BUILD_SHA=$(git rev-parse --short HEAD)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -83,6 +84,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: codev-windows-exe
-          path: target/release/codev.exe
+          path: ${{ env.CODEV_CARGO_TARGET_DIR }}/release/codev.exe
           retention-days: 5
           if-no-files-found: error
