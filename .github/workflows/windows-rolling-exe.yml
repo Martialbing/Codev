@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: true
+      build_ref:
+        description: "Fork branch to build"
+        required: false
+        type: string
+        default: "integration/twork-agent-host"
       upstream_branch:
         description: "Upstream branch to merge"
         required: false
@@ -30,6 +35,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.build_ref || 'integration/twork-agent-host' }}
           fetch-depth: 0
 
       - name: Sync upstream branch
