@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: true
+      force_build:
+        description: "Build even if upstream and fork SHAs match last successful build"
+        required: false
+        type: boolean
+        default: false
       build_ref:
         description: "Fork branch to build"
         required: false
@@ -19,15 +24,74 @@ on:
         type: string
         default: "Twork"
   schedule:
-    # 每天北京时间 06:00 自动拉取 upstream/Twork 并构建最新 codev.exe
-    - cron: "0 22 * * *"
+    # 每小时检查一次 upstream/Twork 是否有新提交，无新提交时直接跳过构建
+    - cron: "0 * * * *"
 
 concurrency:
-  group: windows-rolling-exe-${{ github.ref }}
+  group: windows-rolling-exe-${{ inputs.build_ref || 'integration/twork-agent-host' }}
   cancel-in-progress: true
 
 jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      upstream_sha: ${{ steps.ls.outputs.upstream_sha }}
+      branch: ${{ steps.ls.outputs.branch }}
+      build_ref: ${{ steps.ls.outputs.build_ref }}
+      cache_key: ${{ steps.ls.outputs.cache_key }}
+    steps:
+      - name: Query upstream & fork HEAD SHAs
+        id: ls
+        shell: bash
+        run: |
+          set -euo pipefail
+          BRANCH="${{ inputs.upstream_branch || 'Twork' }}"
+          BUILD_REF="${{ inputs.build_ref || 'integration/twork-agent-host' }}"
+          UPSTREAM_SHA=$(git ls-remote https://github.com/nicheerfeng/Codev.git "refs/heads/${BRANCH}" | awk '{print $1}')
+          if [ -z "$UPSTREAM_SHA" ]; then
+            echo "Failed to resolve upstream/${BRANCH}" >&2
+            exit 1
+          fi
+          FORK_SHA=$(git ls-remote "https://github.com/${{ github.repository }}.git" "refs/heads/${BUILD_REF}" | awk '{print $1}')
+          if [ -z "$FORK_SHA" ]; then
+            FORK_SHA="${{ github.sha }}"
+          fi
+          CACHE_KEY="rolling-built-${BRANCH}-${UPSTREAM_SHA}-${FORK_SHA}"
+          echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "build_ref=${BUILD_REF}" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "fork_sha=${FORK_SHA}" >> "$GITHUB_OUTPUT"
+          echo "cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+          echo "Resolved upstream/${BRANCH}=${UPSTREAM_SHA:0:7}, fork/${BUILD_REF}=${FORK_SHA:0:7}"
+
+      - name: Check if already built for these SHAs
+        id: cache_check
+        uses: actions/cache/restore@v4
+        with:
+          path: .upstream-built-sha
+          key: ${{ steps.ls.outputs.cache_key }}
+          lookup-only: true
+
+      - name: Decide whether to build
+        id: decide
+        shell: bash
+        run: |
+          FORCE="${{ inputs.force_build }}"
+          HIT="${{ steps.cache_check.outputs.cache-hit }}"
+          if [ "$FORCE" = "true" ] || [ "$HIT" != "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "Triggering build (force=${FORCE}, cache_hit=${HIT})"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping build: upstream and fork SHAs already built (${{ steps.ls.outputs.cache_key }})"
+          fi
+
   build-exe:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
     runs-on: windows-latest
     permissions:
       contents: read
@@ -37,19 +101,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.build_ref || 'integration/twork-agent-host' }}
+          ref: ${{ needs.check-upstream.outputs.build_ref }}
           fetch-depth: 0
 
       - name: Sync upstream branch
         if: ${{ github.event_name == 'schedule' || inputs.sync_upstream }}
         shell: pwsh
         run: |
-          $branch = "${{ inputs.upstream_branch || 'Twork' }}"
+          $branch = "${{ needs.check-upstream.outputs.branch }}"
+          $targetSha = "${{ needs.check-upstream.outputs.upstream_sha }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch https://github.com/nicheerfeng/Codev.git $branch
-          git merge --no-edit FETCH_HEAD
-          Write-Host "Merged upstream/$branch -> $(git rev-parse --short HEAD)"
+          git merge --no-edit $targetSha
+          Write-Host "Merged upstream/$branch ($($targetSha.Substring(0,7))) -> $(git rev-parse --short HEAD)"
 
       - uses: pnpm/action-setup@v6
 
@@ -89,3 +154,14 @@ jobs:
           path: ${{ runner.temp }}/codev.exe
           retention-days: 5
           if-no-files-found: error
+
+      - name: Record built SHA marker
+        shell: pwsh
+        run: |
+          Set-Content -Path ".upstream-built-sha" -Value "${{ needs.check-upstream.outputs.cache_key }}" -NoNewline
+
+      - name: Save built SHA marker
+        uses: actions/cache/save@v4
+        with:
+          path: .upstream-built-sha
+          key: ${{ needs.check-upstream.outputs.cache_key }}

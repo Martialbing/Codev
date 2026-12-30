@@ -141,14 +141,24 @@ try {
   const downloadedExe = path.join(tmpDir, "codev.exe");
   if (!existsSync(downloadedExe)) fail(`Artifact 中未找到 codev.exe（${downloadedExe}）。`);
 
-  const backup = target + ".old";
+  const rollbackBackup = target + ".bak";
+  try { copyFileSync(target, rollbackBackup); } catch {}
+  const dir = path.dirname(target);
+  const baseName = path.basename(target);
+  for (const name of (spawnSync("cmd", ["/c", "dir", "/b", `${baseName}.old*`], { cwd: dir, encoding: "utf8" }).stdout || "").split(/\r?\n/)) {
+    const trimmed = name.trim();
+    if (trimmed) {
+      try { rmSync(path.join(dir, trimmed), { force: true }); } catch {}
+    }
+  }
+  let backup = target + ".old";
+  if (existsSync(backup)) {
+    backup = `${target}.old.${Date.now()}`;
+  }
   const running = runningInstances(target);
   if (running.length && restart) {
     step(`结束正在运行的 Codev（PID ${running.map((r) => r.pid).join("、")}）...`);
     stopInstances(running);
-  }
-  if (existsSync(backup)) {
-    try { rmSync(backup, { force: true }); } catch {}
   }
   if (runningInstances(target).length) {
     renameSync(target, backup);
@@ -156,6 +166,7 @@ try {
   }
   copyFileSync(downloadedExe, target);
   try { rmSync(backup, { force: true }); } catch {}
+  step(`已保留回滚备份：${path.basename(rollbackBackup)}`);
 
   const stillRunning = runningInstances(target);
   if (stillRunning.length) {
