@@ -78,12 +78,14 @@ jobs:
           $exe = Join-Path $targetDir "release\codev.exe"
           if (-not (Test-Path $exe)) { throw "Missing built exe: $exe" }
           Get-Item $exe | Select-Object Name, Length, LastWriteTime
+          $stageExe = Join-Path $env:RUNNER_TEMP "codev.exe"
+          Copy-Item -Path $exe -Destination $stageExe -Force
           "CODEV_BUILD_SHA=$(git rev-parse --short HEAD)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Upload codev.exe artifact
         uses: actions/upload-artifact@v4
         with:
           name: codev-windows-exe
-          path: ${{ env.CODEV_CARGO_TARGET_DIR }}/release/codev.exe
+          path: ${{ runner.temp }}/codev.exe
           retention-days: 5
           if-no-files-found: error
